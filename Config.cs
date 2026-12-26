@@ -34,6 +34,9 @@ public sealed class Config
     [JsonConverter(typeof(JsonStringEnumConverter<VibranceMethod>))]
     public VibranceMethod VibranceMethod { get; set; } = VibranceMethod.Auto;
 
+    // Show the preset's name for a moment after switching with the hotkey.
+    public bool ShowPresetName { get; set; } = true;
+
     // Safety: when true, the app always applies a true no-op ramp (Gamma 1.0,
     // Brightness 0, Contrast 1.0) instead of the values above, regardless of
     // Tarkov focus. Use this FIRST on a new machine to confirm the whole

@@ -45,6 +45,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private volatile bool _exiting;
     private readonly System.Windows.Forms.Timer _quickCheckTimer = new() { Interval = 200 };
     private readonly MonitorMoveDetector _moveDetector = new();
+    private readonly PresetPopup _presetPopup = new();
+    private readonly StartupSetting _startup = new(Environment.ProcessPath!);
     private PresetEditor? _presetEditor; // null when the window isn't open
     private int _forceNextCheck; // 1 = the next watchdog check writes even if the ramp looks right
 
@@ -129,6 +131,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             else TurnOff("tray menu");
         };
         menu.Items.Add(onOffItem);
+        var startupItem = new ToolStripMenuItem("Start with Windows");
+        startupItem.Click += (_, _) => ToggleStartup();
+        menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitApplication());
         menu.Opening += (_, _) =>
@@ -137,6 +142,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             FillPresetsMenu(presetsItem);
             identityToggleItem.Text = BuildIdentityToggleText();
             identityToggleItem.Enabled = _config.IdentityTestMode; // nothing to do once it's already off on disk
+            startupItem.Checked = IsStartupOn();
             onOffItem.Text = BuildOnOffText();
             onOffItem.Enabled = !_switch.HasFailed; // only a restart clears a failure
         };
@@ -458,7 +464,53 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void SwitchToNextPreset()
     {
         var next = _config.FindNextPreset();
-        if (next != null) SwitchToPreset(next);
+        if (next == null) return;
+        SwitchToPreset(next);
+        if (_config.ShowPresetName) ShowPresetName(next.Name);
+    }
+
+    private void ShowPresetName(string name)
+    {
+        try
+        {
+            string note = _config.IdentityTestMode ? " (test mode)" : _switch.AllowsChanges ? "" : " (off)";
+            nint window = _watcher.TargetWindow;
+            var screen = window != 0 && NativeMethods.IsWindow(window) ? Screen.FromHandle(window) : Screen.PrimaryScreen;
+            if (screen != null) _presetPopup.ShowText(name + note, screen.Bounds);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Preset name not shown: {ex.Message}"); // only a nicety, so carry on
+        }
+    }
+
+    private bool IsStartupOn()
+    {
+        try
+        {
+            return _startup.IsOn;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Could not read the Start with Windows setting: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void ToggleStartup()
+    {
+        try
+        {
+            bool on = !_startup.IsOn;
+            _startup.Set(on);
+            Logger.Log($"Start with Windows turned {(on ? "on" : "off")}.");
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Could not change Start with Windows: {ex.Message}");
+            _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
+                "Could not change Start with Windows. See debug.log.", ToolTipIcon.Warning);
+        }
     }
 
     private void SwitchToPreset(Preset preset)
@@ -547,6 +599,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _config.Vibrance = fresh.Vibrance;
         _config.VibranceMethod = fresh.VibranceMethod;
         _config.Presets = fresh.Presets;
+        _config.ShowPresetName = fresh.ShowPresetName;
         _config.IdentityTestMode = fresh.IdentityTestMode;
         _config.WatchdogIntervalSeconds = fresh.WatchdogIntervalSeconds;
         _config.ApplyTimeoutMilliseconds = fresh.ApplyTimeoutMilliseconds;
@@ -580,6 +633,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             Logger.Log("WARNING: could not confirm vibrance was restored before exit. The next start will check it.");
         }
         _watcher.Dispose();
+        _presetPopup.Dispose();
         _presetEditor?.Dispose(); // no "save changes?" prompt, which could cancel the exit
         _hotkeyWindow.Dispose();
         _trayIcon.Visible = false;

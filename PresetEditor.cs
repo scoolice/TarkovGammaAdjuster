@@ -105,7 +105,11 @@ internal sealed class PresetEditor : Form
         add.Click += (_, _) => AddPreset();
         _delete.Click += (_, _) => DeleteSelected();
         var listButtons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        listButtons.Controls.AddRange([add, _delete]);
+        var import = new Button { Text = "Import...", AutoSize = true };
+        import.Click += (_, _) => ImportFromFile();
+        var export = new Button { Text = "Export...", AutoSize = true };
+        export.Click += (_, _) => ExportToFile();
+        listButtons.Controls.AddRange([add, _delete, import, export]);
 
         var saveAndUse = new Button { Text = "Save and use", AutoSize = true };
         saveAndUse.Click += (_, _) => Save(useSelected: true);
@@ -198,6 +202,57 @@ internal sealed class PresetEditor : Form
         ShowSelected();
         _unsaved = true;
         ShowMessage("Deleted once you save. Close without saving to keep it.");
+    }
+
+    private const string FileFilter = "Tarkov Gamma presets (*.json)|*.json";
+
+    private void ImportFromFile()
+    {
+        using var dialog = new OpenFileDialog { Filter = FileFilter, Title = "Import presets" };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            Import(File.ReadAllText(dialog.FileName));
+        }
+        catch (Exception ex)
+        {
+            ShowMessage($"Not imported: {ex.Message}");
+        }
+    }
+
+    private void Import(string text)
+    {
+        var (added, skipped) = PresetFile.PickNew(Rows.Select(r => r.Edited), PresetFile.Parse(text));
+        foreach (var preset in added) _list.Items.Add(new Row(null, preset));
+        if (added.Count > 0)
+        {
+            _list.SelectedIndex = _list.Items.Count - added.Count;
+            _unsaved = true;
+        }
+
+        string result = added.Count == 0 ? "Nothing was added." : $"Added {added.Count}. Not saved yet.";
+        if (skipped.Count > 0) result += $" Skipped {skipped.Count}: {string.Join(", ", skipped.Take(3))}{(skipped.Count > 3 ? "..." : ".")}";
+        ShowMessage(result);
+    }
+
+    private void ExportToFile()
+    {
+        if (_list.Items.Count == 0)
+        {
+            ShowMessage("There are no presets to export.");
+            return;
+        }
+        using var dialog = new SaveFileDialog { Filter = FileFilter, Title = "Export presets", FileName = "tarkov-presets.json" };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            File.WriteAllText(dialog.FileName, PresetFile.ToText(Rows.Select(r => r.Edited)));
+            ShowMessage($"Exported {_list.Items.Count} presets to {Path.GetFileName(dialog.FileName)}.");
+        }
+        catch (Exception ex)
+        {
+            ShowMessage($"Not exported: {ex.Message}");
+        }
     }
 
     private bool Save(bool useSelected)

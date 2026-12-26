@@ -95,6 +95,9 @@ back to normal when you tab out.
 
 To update, replace only the exe and keep your `config.json`.
 
+To start it when you sign in, tick **Start with Windows** in the tray menu. If you
+move the app's folder, tick it again.
+
 ## Build & run
 
 Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download) on Windows.
@@ -144,6 +147,9 @@ dotnet publish -c Release -r win-x64 --self-contained true
   the app and gamma keeps working. If colors ever stay too strong, exit the app
   (which removes the Windows filter), then set Digital vibrance back in NVIDIA
   Control Panel.
+- `ShowPresetName`: shows the preset's name on screen for a moment when you switch
+  with the hotkey. It is an ordinary small window and doesn't touch the game. Set it
+  to `false` if you'd rather have nothing drawn over the game.
 - `VibranceMethod`: `"Auto"` (the default) uses NVIDIA where it works and the
   Windows color filter elsewhere. `"Nvidia"` never uses the filter. `"Windows"`
   always uses it, on **all monitors**.
@@ -162,6 +168,11 @@ To make your own, right-click the tray icon and choose **Edit presets...**:
    the bars can't show its effect.
 3. Click **Save and use**, then click into Tarkov to see it. The window can stay
    open, so you can tab back out and adjust.
+
+**Export...** saves your presets to a file, to share or move to another PC.
+**Import...** adds presets from such a file, or from another `config.json`. It
+skips ones you already have and ones that are too strong, and nothing is kept
+until you save.
 
 The editor won't save a preset so strong that Windows may refuse it. You can also
 edit the list in `config.json` and choose Reload config, but nothing checks the
@@ -204,8 +215,11 @@ To read a specific monitor's ramp with the read-only tool, run
 - `MonitorMoveDetector.cs` — spots Tarkov's window moving to another monitor
 - `PresetEditor.cs` — the Edit presets window
 - `app.ico` — the app and tray icon
+- `PresetFile.cs` — reads and writes exported presets
+- `PresetPopup.cs` — shows the preset's name after switching
+- `StartupSetting.cs` — the Start with Windows choice
 - `Config.cs` — loads/saves `config.json`
-- `Logger.cs` — writes `debug.log` next to the exe
+- `Logger.cs` — writes `debug.log` next to the exe (moved to `debug.old.log` at 1 MB)
 
 ## Tools (not part of the app build)
 
