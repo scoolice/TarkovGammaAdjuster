@@ -12,8 +12,14 @@ trigger a driver reset (TDR) — momentary "no signal" on all monitors — on
 some multi-monitor / modern-driver combinations. This build adds real
 safety infrastructure to limit the blast radius and give you fast recovery,
 but it does **not** eliminate the underlying fragility of the API itself.
-Follow the staged testing procedure below every time you set this up on a
-new machine.
+
+Before its first change to each monitor, the app runs a quick self-test (see
+below). It can't rule out every problem, so know how to recover first:
+
+**If your display goes black or shows "no signal":** press **Win + Ctrl +
+Shift + B** to restart the graphics driver. If that doesn't help within a few
+seconds, hold the power button. Nothing the app changes survives a reboot.
+More detail in [If your display goes black](#if-your-display-goes-black-or-shows-no-signal).
 
 ## How it works
 
@@ -31,6 +37,15 @@ new machine.
   sign of a driver hang), the app doesn't block: it logs a critical warning
   and trips the kill switch. The normal ramp is written as soon as the stuck
   call returns.
+- **Self-test**: before the first change to each monitor in a session, the
+  app writes that monitor's normal ramp back (no visible change, or a repair
+  if a crash left Tarkov's ramp on screen), reads it again and checks it was
+  kept. Vibrance gets the same check. Only then do your values apply. If the
+  write is refused, hangs, can't be read back or comes back different, the
+  app stops and puts colors back to normal, just like the kill switch.
+  A pass only shows that your display driver responds. It can't show that
+  stronger values are safe, and because the check itself writes once, a
+  failed check may already have touched the display.
 - **Crash recovery**: `active-ramp.json` exists next to the exe while the
   Tarkov ramp may be on screen. If the app crashes, the next launch uses it to
   restore your normal ramp. Leave it alone; it is deleted automatically.
@@ -62,27 +77,24 @@ back to normal when you tab out.
 - To avoid it, leave `Vibrance` out of your presets, or set `VibranceMethod` to
   `"Nvidia"`.
 
-## Staged testing procedure (do this in order)
+## Being extra careful (optional)
 
-1. **Identity test mode (default, safe).** `config.json` ships with
-   `"IdentityTestMode": true`. In this mode, every "apply" is a true no-op
-   (Gamma 1.0 / Brightness 0 / Contrast 1.0) — the exact same values as
-   whatever the display already has. Build and run the app like this
-   first. Tab in and out of Tarkov a few times. You should see **zero**
-   visual change, and `debug.log` should show a `Wrote Tarkov ramp` or
-   `Wrote neutral ramp` line for each focus change, with no timeouts or kill-switch
-   triggers. This confirms detection, the device-context path, the
-   focus handling, and the hotkey are all stable on your machine *before* any
-   real value is ever written.
-2. **Small nudge.** Once step 1 is solid, set `IdentityTestMode` to
-   `false` and dial `Gamma`/`Brightness`/`Contrast` to something very
-   close to neutral (e.g. `Gamma: 1.05, Brightness: 0.01, Contrast: 1.02`).
-   Reload config from the tray menu (no restart needed) and test again.
-3. **Increase gradually.** Only after a stable run at a small value, nudge
-   toward your real target values, retesting stability each step.
-4. **Know your off switch.** Before every session, confirm `Ctrl+Alt+Home`
-   is muscle memory. If anything looks wrong — flicker, lag, odd colors —
-   hit it immediately.
+You don't need this for normal use: the self-test runs on its own. If you want
+to go step by step on a new machine anyway:
+
+1. **Test mode.** Set `"IdentityTestMode": true` in `config.json`. Every change
+   is then a no-op (Gamma 1.0 / Brightness 0 / Contrast 1.0, vibrance left
+   alone), but the self-test still runs. Tab in and out of Tarkov a few times.
+   You should see **no** change, and `debug.log` should show `Self-test passed`
+   and a `Wrote ... ramp` line for each focus change, with no timeouts or
+   kill-switch lines. When you're happy, choose **Turn off test mode** in the
+   tray menu. It applies at once, no restart needed.
+2. **Small nudge.** Pick or make a preset very close to normal (e.g. Gamma
+   1.05, Brightness 0.01, Contrast 1.02) and test again.
+3. **Increase gradually** toward your real values, retesting each step.
+
+Either way, know your off switch: `Ctrl+Alt+Home`. If anything looks wrong —
+flicker, lag, odd colors — press it immediately.
 
 ## Install
 
@@ -90,10 +102,12 @@ back to normal when you tab out.
    folder. Nothing else needs installing (64-bit Windows 10 or 11).
 2. Run `TarkovGammaAdjuster.exe`. Windows may warn about an unknown publisher,
    because the exe isn't signed.
-3. It starts in test mode, which changes nothing on screen. Follow the staged
-   testing procedure above, then right-click the tray icon to pick a preset.
+3. Right-click the tray icon to pick a preset, then switch to Tarkov. Read
+   the warning at the top first.
 
-To update, replace only the exe and keep your `config.json`.
+To update, replace only the exe and keep your `config.json`. If you're coming
+from 1.0, your `config.json` still has test mode on: choose **Turn off test
+mode** in the tray menu once.
 
 To start it when you sign in, tick **Start with Windows** in the tray menu. If you
 move the app's folder, tick it again.
@@ -126,14 +140,15 @@ dotnet publish -c Release -r win-x64 --self-contained true
   "Gamma": 1.35,
   "Brightness": 0.06,
   "Contrast": 1.15,
-  "IdentityTestMode": true,
+  "IdentityTestMode": false,
   "WatchdogIntervalSeconds": 5,
   "ApplyTimeoutMilliseconds": 1500
 }
 ```
 
-- `IdentityTestMode`: see staged testing procedure above. Leave `true`
-  until you've confirmed stability.
+- `IdentityTestMode`: optional, `false` by default. When `true`, nothing
+  visible changes; see [Being extra careful](#being-extra-careful-optional).
+  The tray menu's **Turn off test mode** ends it at once.
 - `WatchdogIntervalSeconds`: how often the app checks the display and corrects
   it if needed. Changing it requires a restart.
 - `ApplyTimeoutMilliseconds`: how long a single gamma-ramp write is allowed
@@ -143,8 +158,9 @@ dotnet publish -c Release -r win-x64 --self-contained true
   true black black, so small steps (0.01 to 0.02) are visible.
 - `Vibrance` (optional): color strength, 0 to 100, on the same scale as NVIDIA
   Control Panel (50 is normal). Leave it out to keep vibrance unchanged. Off in
-  identity test mode. If a change is refused, vibrance stays off until you restart
-  the app and gamma keeps working. If colors ever stay too strong, exit the app
+  test mode. If its self-test fails, the app stops, as with gamma. If a later
+  change is refused, vibrance stays off until you restart the app and gamma
+  keeps working. If colors ever stay too strong, exit the app
   (which removes the Windows filter), then set Digital vibrance back in NVIDIA
   Control Panel.
 - `ShowPresetName`: shows the preset's name on screen for a moment when you switch

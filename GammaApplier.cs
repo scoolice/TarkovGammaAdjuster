@@ -38,6 +38,8 @@ internal sealed class GammaApplier
     private TintedDisplay? _tinted; // display that may currently show the Tarkov ramp
     private string? _lastDeviceName;
     private bool _loggedNoDisplay;
+    private readonly HashSet<string> _checkedMonitors = new(); // passed the self-test this session
+    private string? _failure; // why the current update failed, for the message
 
     /// <summary>A call failed or timed out. Raised on a background thread.</summary>
     public event Action<string>? ApplyFailed;
@@ -119,6 +121,7 @@ internal sealed class GammaApplier
             }
 
             Outcome outcome;
+            _failure = null;
             try
             {
                 outcome = BringDisplayUpToDate(force, reason);
@@ -142,7 +145,7 @@ internal sealed class GammaApplier
                 Monitor.PulseAll(_lock);
             }
 
-            if (outcome == Outcome.Failed) RaiseFailed("apply failed");
+            if (outcome == Outcome.Failed) RaiseFailed(_failure ?? "apply failed");
         }
     }
 
@@ -182,6 +185,15 @@ internal sealed class GammaApplier
         var current = Guarded("ramp read", () => _display.Read(display.DeviceName));
         var neutral = GetNeutral(display.MonitorId, current);
 
+        // Before the first Tarkov change to a monitor this session, check that
+        // its driver takes a write and keeps it. Comes after GetNeutral, so a
+        // ramp left over from a crash is never mistaken for the normal one.
+        if (useTarkov && !_checkedMonitors.Contains(display.MonitorId))
+        {
+            if (!SelfTest(display, neutral)) return Outcome.Failed;
+            current = neutral; // what the self-test just put on screen
+        }
+
         NativeMethods.RAMP target;
         lock (_lock) target = useTarkov ? _tarkovRamp : neutral;
 
@@ -212,6 +224,38 @@ internal sealed class GammaApplier
         Logger.Log($"Wrote {(useTarkov ? "Tarkov" : "neutral")} ramp to {display.DeviceName} ({reason}).");
         if (!useTarkov) MarkNeutralShown();
         return Outcome.Written;
+    }
+
+    /// <summary>
+    /// Writes the monitor's normal ramp back (no visible change, or a repair
+    /// after a crash) and reads it again. A pass only shows that the driver
+    /// responds; it can't show that stronger values are safe. Anything other
+    /// than a clean pass counts as a failure, which stops the app.
+    /// </summary>
+    private bool SelfTest(DisplayTarget display, NativeMethods.RAMP neutral)
+    {
+        string where = display.DeviceName;
+        if (!Guarded("ramp write", () => _display.Write(where, neutral)))
+        {
+            _failure = $"self-test: {where} refused a write of its normal ramp";
+        }
+        else if (Guarded("ramp read", () => _display.Read(where)) is not { } readBack)
+        {
+            _failure = $"self-test: could not read {where} back after writing its normal ramp";
+        }
+        else if (!GammaRampBuilder.Matches(readBack, neutral))
+        {
+            _failure = $"self-test: {where} kept a different ramp than the one written";
+        }
+        else
+        {
+            _checkedMonitors.Add(display.MonitorId);
+            Logger.Log($"Self-test passed on {where}: the display driver took the normal ramp and kept it.");
+            return true;
+        }
+
+        Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
+        return false;
     }
 
     /// <summary>The display Tarkov's window is on, or null if that can't be told for sure.</summary>

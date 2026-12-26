@@ -33,9 +33,16 @@ internal sealed class VibranceApplier
     // Only touched by the worker thread:
     private readonly Dictionary<string, Changed> _changed = new();
     private readonly HashSet<string> _loggedUnsupported = new();
+    private readonly HashSet<string> _checkedMonitors = new(); // passed the self-test this session
 
     /// <summary>A change was refused. Raised on the worker thread.</summary>
     public event Action<string>? Failed;
+
+    /// <summary>
+    /// The self-test before a monitor's first change didn't pass cleanly. Treated
+    /// like a stuck call: it stops the whole app. Raised on the worker thread.
+    /// </summary>
+    public event Action<string>? CheckFailed;
 
     /// <summary>A driver call is stuck. Raised on a background thread.</summary>
     public event Action<string>? TimedOut;
@@ -138,6 +145,24 @@ internal sealed class VibranceApplier
 
         int normal = _changed.TryGetValue(target.MonitorId, out var known) ? known.Normal : current.Value;
 
+        if (!_checkedMonitors.Contains(target.MonitorId))
+        {
+            if (!SelfTest(target, normal))
+            {
+                // Not "return false": that would only turn vibrance off. A failed
+                // self-test stops everything, and the restore follows from that.
+                return true;
+            }
+            if (normal == wanted)
+            {
+                // The self-test already put the wanted level on screen (a repair
+                // after a crash), so there's nothing left to undo here.
+                _changed.Remove(target.MonitorId);
+                SaveMarker();
+                return true;
+            }
+        }
+
         // Saved BEFORE the change, so a crash at any later point is recoverable.
         _changed[target.MonitorId] = new Changed(target.MonitorId, normal, wanted.Value);
         SaveMarker();
@@ -149,6 +174,32 @@ internal sealed class VibranceApplier
         if (!Guarded("vibrance write", () => _display.Write(target.DeviceName, wanted.Value))) return false;
         Logger.Log($"Set vibrance on {target.DeviceName} to {wanted} (normal is {normal}).");
         return true;
+    }
+
+    /// <summary>
+    /// Sets the monitor's normal level (no visible change, or a repair after a
+    /// crash) and reads it back. A pass only shows that the driver responds.
+    /// </summary>
+    private bool SelfTest(DisplayTarget target, int normal)
+    {
+        string where = target.DeviceName;
+        string failure;
+        if (!Guarded("vibrance write", () => _display.Write(where, normal)))
+            failure = $"vibrance self-test: {where} refused its normal level ({normal})";
+        else if (Guarded("vibrance read", () => _display.Read(where)) is not { } readBack)
+            failure = $"vibrance self-test: could not read {where} back after setting its normal level";
+        else if (readBack != normal)
+            failure = $"vibrance self-test: {where} kept {readBack} instead of {normal}";
+        else
+        {
+            _checkedMonitors.Add(target.MonitorId);
+            Logger.Log($"Vibrance self-test passed on {where}: the driver took level {normal} and kept it.");
+            return true;
+        }
+
+        Logger.Log($"Self-test FAILED: {failure}. Not changing vibrance.");
+        Raise(CheckFailed, failure);
+        return false;
     }
 
     private bool RestoreAllExcept(string? monitorId)

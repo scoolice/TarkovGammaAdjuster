@@ -13,7 +13,8 @@ internal static class ColorFilterTests
         public float[] Shown = WindowsColorFilter.BuildEffect(50); // what Windows has on screen
         public VibranceMethod Method;
         public int? Wanted;
-        public int Failures;
+        public int Failures; // vibrance-only: turns vibrance off
+        public int Stops; // failed self-test: stops the whole app
         public bool Refuse;
         private readonly VibranceApplier _applier;
 
@@ -31,6 +32,7 @@ internal static class ColorFilterTests
             _applier = new VibranceApplier(new VibranceChooser(Nvidia, filter, () => Method), Marker,
                 () => Wanted, () => 1, () => TimeSpan.FromSeconds(2));
             _applier.Failed += _ => Interlocked.Increment(ref Failures);
+            _applier.CheckFailed += _ => Interlocked.Increment(ref Stops);
             _applier.Start();
         }
 
@@ -117,9 +119,18 @@ internal static class ColorFilterTests
 
     private static void FailuresAndCrashes()
     {
+        // Refused at the very first change: the self-test fails, which stops everything.
         var rig = new Rig(VibranceMethod.Windows) { Refuse = true };
         rig.Want(80);
-        Check("refused: reported", Until(() => rig.Failures == 1));
+        Check("refused at the self-test: stops the app", Until(() => rig.Stops == 1) && rig.Failures == 0 && rig.FilterIs(50));
+
+        // Refused later, after the self-test passed: vibrance only, as before.
+        rig = new Rig(VibranceMethod.Windows);
+        rig.Want(80);
+        rig.Want(null);
+        rig.Refuse = true;
+        rig.Want(80);
+        Check("refused after the self-test: reported", Until(() => rig.Failures == 1) && rig.Stops == 0);
         rig.Refuse = false;
         rig.Want(null);
         Check("refused: normal afterwards", rig.IsNormal);

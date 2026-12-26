@@ -66,8 +66,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         if (_config.IdentityTestMode)
         {
-            Logger.Log("IDENTITY TEST MODE IS ON — all ramp applies will be a true no-op (Gamma 1.0/Brightness 0/Contrast 1.0). " +
-                       "Set IdentityTestMode to false in config.json only after confirming stable operation.");
+            Logger.Log("Test mode is on: every change is a no-op (Gamma 1.0/Brightness 0/Contrast 1.0, vibrance untouched). " +
+                       "\"Turn off test mode\" in the tray menu ends it right away.");
         }
 
         // Captures each monitor's normal ramp before it first writes to it, so
@@ -93,6 +93,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             timeout: () => TimeSpan.FromMilliseconds(Math.Max(_config.ApplyTimeoutMilliseconds, 3000)));
         _vibrance.Failed += OnVibranceFailed;
         _vibrance.TimedOut += OnApplyFailed;
+        _vibrance.CheckFailed += OnApplyFailed; // a failed self-test stops everything, like a stuck call
 
         // Invisible window that owns the hotkeys. Its events arrive on the UI thread.
         _hotkeyWindow = new HotkeyWindow();
@@ -122,9 +123,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("Edit presets...", null, (_, _) => OpenPresetEditor());
         menu.Items.Add("Reload config", null, (_, _) => ReloadConfig());
         menu.Items.Add("Restore default gamma now", null, (_, _) => RestoreNow());
-        var identityToggleItem = new ToolStripMenuItem(BuildIdentityToggleText());
-        identityToggleItem.Click += (_, _) => DisableIdentityTestModeForNextLaunch();
-        menu.Items.Add(identityToggleItem);
+        var testModeItem = new ToolStripMenuItem("Turn off test mode") { Visible = _config.IdentityTestMode };
+        testModeItem.Click += (_, _) => TurnOffTestMode();
+        menu.Items.Add(testModeItem);
         var onOffItem = new ToolStripMenuItem(BuildOnOffText());
         onOffItem.Click += (_, _) =>
         {
@@ -141,8 +142,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             statusItem.Text = BuildStatusText();
             FillPresetsMenu(presetsItem);
-            identityToggleItem.Text = BuildIdentityToggleText();
-            identityToggleItem.Enabled = _config.IdentityTestMode; // nothing to do once it's already off on disk
+            testModeItem.Visible = _config.IdentityTestMode; // Reload config can turn it back on
             startupItem.Checked = IsStartupOn();
             onOffItem.Text = BuildOnOffText();
             onOffItem.Enabled = !_switch.HasFailed; // only a restart clears a failure
@@ -268,7 +268,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private string BuildStatusText()
     {
         if (_config.IdentityTestMode)
-            return "Values: identity test mode (no-op)";
+            return "Values: test mode (no change)";
 
         string name = _config.FindActivePreset()?.Name ?? "Custom";
         return $"{name}: Gamma {_config.Gamma:0.###}, Brightness {GammaRampBuilder.LimitBrightness(_config.Brightness):0.###}, Contrast {_config.Contrast:0.###}" +
@@ -276,22 +276,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
                (_valuesTooStrong ? " (too strong, not used)" : "");
     }
 
-    private string BuildIdentityToggleText()
-    {
-        return _config.IdentityTestMode
-            ? "Disable identity test mode (takes effect next launch)"
-            : "Identity test mode already off";
-    }
-
-    private void DisableIdentityTestModeForNextLaunch()
+    /// <summary>
+    /// Ends test mode right away and remembers that. Shown only while test mode
+    /// is on, which also gives anyone updating from 1.0 (whose config.json
+    /// still says true) a way out without editing the file. No restart is
+    /// needed: each monitor's self-test runs before its first real change.
+    /// </summary>
+    private void TurnOffTestMode()
     {
         if (!_config.IdentityTestMode) return; // nothing to do
 
-        // Deliberately does NOT apply this live — only writes it to disk.
-        // The running session keeps behaving exactly as it started (still a
-        // no-op) so you get one more clean pipeline check on the next
-        // restart before real values are ever live, same as editing
-        // config.json by hand would give you.
         if (!Config.TryLoad(out var onDisk, out string error))
         {
             ShowConfigError(error); // saving now would wipe the user's settings
@@ -299,12 +293,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         onDisk.IdentityTestMode = false;
         onDisk.Save();
+        _config.IdentityTestMode = false;
 
-        Logger.Log("IdentityTestMode set to false on disk via tray menu. " +
-                   "Current session is UNCHANGED (still identity/no-op) — restart the app for it to take effect.");
+        _applier.SetTarkovRamp(BuildTarkovRamp());
+        _applier.Request("test mode turned off", force: _tarkovCurrentlyFocused);
+        _vibrance.Request();
+        Logger.Log("Test mode turned off from the tray menu, now and for later starts.");
+        _trayIcon.Text = BuildTrayText();
         _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
-            "Identity test mode will be OFF on next launch. This session is unaffected — restart to apply.",
-            ToolTipIcon.Info);
+            "Test mode is off. Your values apply the next time Tarkov is in front.", ToolTipIcon.Info);
     }
 
     private string BuildOnOffText()
@@ -446,9 +443,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         PostToUi(() =>
         {
             _trayIcon.Text = BuildTrayText();
-            _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
-                $"Kill switch engaged ({reason}). Display forced to normal. Restart the app to re-enable.",
-                ToolTipIcon.Warning);
+            // A self-test may already have written once, so don't promise the
+            // monitor was left untouched, and keep the recovery keys in view.
+            string text = reason.Contains("self-test")
+                ? $"Your display didn't pass the check before the first change ({reason}). " +
+                  "The app stopped and put colors back to normal. If the screen goes black, press Win+Ctrl+Shift+B."
+                : $"Kill switch engaged ({reason}). Display forced to normal. Restart the app to re-enable.";
+            _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster", text, ToolTipIcon.Warning);
         });
     }
 

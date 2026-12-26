@@ -37,13 +37,12 @@ public sealed class Config
     // Show the preset's name for a moment after switching with the hotkey.
     public bool ShowPresetName { get; set; } = true;
 
-    // Safety: when true, the app always applies a true no-op ramp (Gamma 1.0,
-    // Brightness 0, Contrast 1.0) instead of the values above, regardless of
-    // Tarkov focus. Use this FIRST on a new machine to confirm the whole
-    // pipeline (detection, CreateDC, SetDeviceGammaRamp, watchdog, hotkey) is
-    // stable with zero visual change, before ever trying real adjustment
-    // values. See README's staged testing procedure.
-    public bool IdentityTestMode { get; set; } = true;
+    // Optional, off by default: when true, every change is a no-op ramp (Gamma
+    // 1.0, Brightness 0, Contrast 1.0) and vibrance is left alone. Not needed
+    // for normal use, because each monitor gets an automatic self-test before
+    // its first real change; this is for being extra careful or troubleshooting.
+    // While on, the tray menu offers "Turn off test mode", which applies at once.
+    public bool IdentityTestMode { get; set; } = false;
 
     // How often the watchdog re-asserts the current target ramp, as a
     // self-healing measure in case a prior write silently failed or got

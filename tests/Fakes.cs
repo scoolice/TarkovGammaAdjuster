@@ -24,6 +24,9 @@ internal sealed class FakeGamma : FakeMonitors, IDisplayGamma
 {
     private readonly Dictionary<string, NativeMethods.RAMP> _shown = new();
     public int Writes;
+    public volatile bool ReadFails; // Read returns nothing
+    public Func<NativeMethods.RAMP, NativeMethods.RAMP>? Keeps; // what the "driver" really keeps of a write
+    public readonly List<(string Device, NativeMethods.RAMP Ramp)> Log = new(); // every accepted write, in order
 
     public FakeGamma(Func<string, NativeMethods.RAMP> normal)
     {
@@ -36,12 +39,13 @@ internal sealed class FakeGamma : FakeMonitors, IDisplayGamma
         set { lock (_shown) _shown[device] = value; }
     }
 
-    public NativeMethods.RAMP? Read(string device) => this[device];
+    public NativeMethods.RAMP? Read(string device) => ReadFails ? null : this[device];
 
     public bool Write(string device, NativeMethods.RAMP ramp)
     {
         if (!AcceptWrite()) return false;
-        this[device] = ramp;
+        this[device] = Keeps?.Invoke(ramp) ?? ramp;
+        lock (Log) Log.Add((device, ramp));
         Interlocked.Increment(ref Writes);
         return true;
     }
@@ -52,6 +56,8 @@ internal sealed class FakeVibrance : FakeMonitors, IVibranceDisplay
     public readonly Dictionary<string, int?> Level; // null = no NVIDIA on that monitor
     public int Calls;
     public Action? OnRead;
+    public Func<int, int?>? Keeps; // what the "driver" really keeps of a write; null = reads fail after it
+    public readonly List<(string Device, int Level)> Log = new(); // every accepted write, in order
 
     public FakeVibrance(int? d1 = 50, int? d2 = 55, int? d3 = 60) =>
         Level = new() { ["D1"] = d1, ["D2"] = d2, ["D3"] = d3 };
@@ -69,7 +75,8 @@ internal sealed class FakeVibrance : FakeMonitors, IVibranceDisplay
     {
         Calls++;
         if (!AcceptWrite()) return false;
-        Level[device] = level;
+        Level[device] = Keeps != null ? Keeps(level) : level;
+        lock (Log) Log.Add((device, level));
         return true;
     }
 }

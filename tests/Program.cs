@@ -14,6 +14,7 @@ internal static class Program
         Test.Group("Gamma on the right monitor", GammaApplierTests.Run);
         Test.Group("Vibrance", VibranceTests.Run);
         Test.Group("Windows color filter", ColorFilterTests.Run);
+        Test.Group("Self-test before the first change", SelfTestTests.Run);
         Test.Group("Off, on and failures", OnOffTests.Run);
         Test.Group("Presets and their editor", PresetTests.Run);
         Test.Group("Windows, startup and log", AppTests.Run);
