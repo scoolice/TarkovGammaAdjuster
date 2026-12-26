@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>TarkovGammaAdjuster.Tests</RootNamespace>
+    <!-- Also runs on a PC that only has a newer .NET -->
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+
+  <!-- The app's own code, except its entry point and tray icon -->
+  <ItemGroup>
+    <Compile Include="../*.cs" Exclude="../Program.cs" LinkBase="App" />
+  </ItemGroup>
+
+</Project>

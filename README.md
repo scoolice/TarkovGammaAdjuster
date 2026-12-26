@@ -175,8 +175,8 @@ skips ones you already have and ones that are too strong, and nothing is kept
 until you save.
 
 The editor won't save a preset so strong that Windows may refuse it. You can also
-edit the list in `config.json` and choose Reload config, but nothing checks the
-strength then:
+edit the list in `config.json` and choose Reload config. If a preset there is too
+strong, the app says so and keeps gamma normal while it's selected:
 
 ```json
 "Presets": [
@@ -220,6 +220,16 @@ To read a specific monitor's ramp with the read-only tool, run
 - `StartupSetting.cs` — the Start with Windows choice
 - `Config.cs` — loads/saves `config.json`
 - `Logger.cs` — writes `debug.log` next to the exe (moved to `debug.old.log` at 1 MB)
+
+## Tests
+
+```powershell
+dotnet run --project tests
+```
+
+Takes a few seconds. The tests use pretend monitors, including ones that refuse
+changes, get stuck or are unplugged, so they never change your real display. Run
+them after every change.
 
 ## Tools (not part of the app build)
 

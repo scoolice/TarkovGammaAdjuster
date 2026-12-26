@@ -1,0 +1,75 @@
+namespace TarkovGammaAdjuster.Tests;
+
+/// <summary>Three pretend monitors, D1 to D3, with the ids m1 to m3.</summary>
+internal abstract class FakeMonitors
+{
+    public readonly Dictionary<string, string> Connected = new() { ["D1"] = "m1", ["D2"] = "m2", ["D3"] = "m3" };
+    public volatile string? TarkovIsOn = "D2"; // null = can't be told
+    public volatile bool Refuse;
+    public readonly ManualResetEventSlim NotStuck = new(true); // Reset() makes writes hang
+
+    public DisplayTarget? FindPrimary() => new("D2", Connected["D2"]);
+    public DisplayTarget? FindForWindow(nint window) => TarkovIsOn is { } name ? new(name, Connected[name]) : null;
+    public string? FindDeviceByMonitor(string id) => Connected.FirstOrDefault(m => m.Value == id).Key;
+
+    /// <summary>Waits while stuck. False if this write should be refused.</summary>
+    protected bool AcceptWrite()
+    {
+        NotStuck.Wait();
+        return !Refuse;
+    }
+}
+
+internal sealed class FakeGamma : FakeMonitors, IDisplayGamma
+{
+    private readonly Dictionary<string, NativeMethods.RAMP> _shown = new();
+    public int Writes;
+
+    public FakeGamma(Func<string, NativeMethods.RAMP> normal)
+    {
+        foreach (string name in Connected.Keys) _shown[name] = normal(name);
+    }
+
+    public NativeMethods.RAMP this[string device]
+    {
+        get { lock (_shown) return _shown[device]; }
+        set { lock (_shown) _shown[device] = value; }
+    }
+
+    public NativeMethods.RAMP? Read(string device) => this[device];
+
+    public bool Write(string device, NativeMethods.RAMP ramp)
+    {
+        if (!AcceptWrite()) return false;
+        this[device] = ramp;
+        Interlocked.Increment(ref Writes);
+        return true;
+    }
+}
+
+internal sealed class FakeVibrance : FakeMonitors, IVibranceDisplay
+{
+    public readonly Dictionary<string, int?> Level; // null = no NVIDIA on that monitor
+    public int Calls;
+    public Action? OnRead;
+
+    public FakeVibrance(int? d1 = 50, int? d2 = 55, int? d3 = 60) =>
+        Level = new() { ["D1"] = d1, ["D2"] = d2, ["D3"] = d3 };
+
+    public bool Shows(int d1, int d2, int d3) => Level["D1"] == d1 && Level["D2"] == d2 && Level["D3"] == d3;
+
+    public int? Read(string device)
+    {
+        Calls++;
+        OnRead?.Invoke();
+        return Level[device];
+    }
+
+    public bool Write(string device, int level)
+    {
+        Calls++;
+        if (!AcceptWrite()) return false;
+        Level[device] = level;
+        return true;
+    }
+}

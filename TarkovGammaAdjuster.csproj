@@ -26,7 +26,7 @@
 
   <!-- Separate programs; not part of the tray app -->
   <PropertyGroup>
-    <DefaultItemExcludes>$(DefaultItemExcludes);tools/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tools/**;tests/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
