@@ -11,6 +11,7 @@ internal abstract class FakeMonitors
     public DisplayTarget? FindPrimary() => new("D2", Connected["D2"]);
     public DisplayTarget? FindForWindow(nint window) => TarkovIsOn is { } name ? new(name, Connected[name]) : null;
     public string? FindDeviceByMonitor(string id) => Connected.FirstOrDefault(m => m.Value == id).Key;
+    public IReadOnlyList<DisplayTarget> ListActive() => Connected.Select(m => new DisplayTarget(m.Key, m.Value)).ToList();
 
     /// <summary>Waits while stuck. False if this write should be refused.</summary>
     protected bool AcceptWrite()

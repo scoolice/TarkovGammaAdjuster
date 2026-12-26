@@ -3,7 +3,6 @@
   "Gamma": 1.35,
   "Brightness": 0.06,
   "Contrast": 1.15,
-  "IdentityTestMode": false,
   "WatchdogIntervalSeconds": 5,
   "ApplyTimeoutMilliseconds": 1500
 }

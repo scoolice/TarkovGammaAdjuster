@@ -40,9 +40,14 @@ internal sealed class GammaApplier
     private bool _loggedNoDisplay;
     private readonly HashSet<string> _checkedMonitors = new(); // passed the self-test this session
     private string? _failure; // why the current update failed, for the message
+    private volatile bool _startupCheckPending; // set by RequestStartupCheck, cleared on pass or failure
+    private bool _loggedNoDisplayToCheck;
 
     /// <summary>A call failed or timed out. Raised on a background thread.</summary>
     public event Action<string>? ApplyFailed;
+
+    /// <summary>Every connected monitor passed the startup check. Raised on the worker thread.</summary>
+    public event Action? StartupCheckPassed;
 
     public GammaApplier(IDisplayGamma display, RampMarkerStore markerStore,
         NativeMethods.RAMP tarkovRamp, Func<bool> shouldUseTarkovRamp, Func<nint> tarkovWindow,
@@ -71,6 +76,18 @@ internal sealed class GammaApplier
     /// Without force, it only writes if the display doesn't already match.
     /// </summary>
     public void Request(string reason, bool force) => Enqueue(reason, force);
+
+    /// <summary>
+    /// Asks the worker to check every connected monitor before anything else:
+    /// write its normal ramp back, read it again, compare. StartupCheckPassed
+    /// or ApplyFailed tells the result. Also cleans up after a crash, since the
+    /// normal ramp is what gets written.
+    /// </summary>
+    public void RequestStartupCheck()
+    {
+        _startupCheckPending = true;
+        Enqueue("startup check", force: true);
+    }
 
     /// <summary>Like a forced Request, but waits. Returns false on failure or timeout.</summary>
     public bool RequestAndWait(string reason, TimeSpan maxWait)
@@ -151,6 +168,13 @@ internal sealed class GammaApplier
 
     private Outcome BringDisplayUpToDate(bool force, string reason)
     {
+        if (_startupCheckPending)
+        {
+            var checkOutcome = RunStartupCheck();
+            if (checkOutcome != Outcome.Written) return checkOutcome;
+            force = false; // the check just wrote the normal ramps; don't write them again
+        }
+
         bool useTarkov = _shouldUseTarkovRamp();
 
         // Looked up every time, because Windows can rename displays after a
@@ -183,6 +207,16 @@ internal sealed class GammaApplier
         if (!RestorePreviousMonitor(display)) return Outcome.Failed;
 
         var current = Guarded("ramp read", () => _display.Read(display.DeviceName));
+
+        // Nothing of ours to undo here, and the normal ramp is unknown: writing
+        // a guessed one would wipe the user's calibration.
+        if (!useTarkov && current == null && _tinted == null && _marker == null &&
+            !_neutralByMonitor.ContainsKey(display.MonitorId))
+        {
+            Logger.Log($"Could not read {display.DeviceName}, but nothing was changed there. Leaving it alone.");
+            return Outcome.UpToDate;
+        }
+
         var neutral = GetNeutral(display.MonitorId, current);
 
         // Before the first Tarkov change to a monitor this session, check that
@@ -256,6 +290,54 @@ internal sealed class GammaApplier
 
         Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
         return false;
+    }
+
+    /// <summary>
+    /// The self-test on every connected monitor. Any failure is final: the
+    /// check isn't retried, so a failing display is written to only once.
+    /// </summary>
+    private Outcome RunStartupCheck()
+    {
+        var displays = Guarded("display lookup", _display.ListActive);
+        if (displays.Count == 0)
+        {
+            // Can happen while Windows is still starting up. The watchdog asks again.
+            if (!_loggedNoDisplayToCheck) Logger.Log("No monitors found for the startup check yet. Will check again.");
+            _loggedNoDisplayToCheck = true;
+            return Outcome.Skipped;
+        }
+
+        foreach (var display in displays)
+        {
+            if (_checkedMonitors.Contains(display.MonitorId)) continue;
+
+            var current = Guarded("ramp read", () => _display.Read(display.DeviceName));
+            if (current == null)
+            {
+                // Don't guess a normal ramp and write it over the user's calibration.
+                _failure = $"self-test: could not read {display.DeviceName}'s current ramp";
+                Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
+                _startupCheckPending = false;
+                return Outcome.Failed;
+            }
+            if (!SelfTest(display, GetNeutral(display.MonitorId, current)))
+            {
+                _startupCheckPending = false;
+                return Outcome.Failed;
+            }
+        }
+
+        _startupCheckPending = false;
+        Logger.Log($"Startup check passed on {displays.Count} monitor(s). Changes are allowed now.");
+        try
+        {
+            StartupCheckPassed?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"StartupCheckPassed handler threw: {ex}");
+        }
+        return Outcome.Written;
     }
 
     /// <summary>The display Tarkov's window is on, or null if that can't be told for sure.</summary>

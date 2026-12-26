@@ -39,7 +39,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private readonly VibranceApplier _vibrance; // the only thing that changes vibrance
 
-    private volatile bool _vibranceFailed; // a change was refused: leave vibrance alone until restart
+    private volatile bool _checkPassed; // every monitor passed the startup check; nothing changes before
+    private volatile bool _configBroken; // config.json couldn't be read: change nothing until it's fixed
     private volatile bool _tarkovCurrentlyFocused;
     private readonly OnOffSwitch _switch = new(); // off by the user (reversible) or by a failure (until restart)
     private bool _valuesTooStrong; // Windows might refuse the current values, so the normal ramp is used instead
@@ -61,14 +62,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             Logger.Log($"config.json could not be read, using safe defaults (file left as is): {configError}");
         }
         Logger.Log($"Loaded config: ProcessName='{_config.ProcessName}', Gamma={_config.Gamma}, " +
-                   $"Brightness={_config.Brightness}, Contrast={_config.Contrast}, Vibrance={_config.Vibrance?.ToString() ?? "unchanged"} ({_config.VibranceMethod}), " +
-                   $"IdentityTestMode={_config.IdentityTestMode}");
-
-        if (_config.IdentityTestMode)
-        {
-            Logger.Log("Test mode is on: every change is a no-op (Gamma 1.0/Brightness 0/Contrast 1.0, vibrance untouched). " +
-                       "\"Turn off test mode\" in the tray menu ends it right away.");
-        }
+                   $"Brightness={_config.Brightness}, Contrast={_config.Contrast}, Vibrance={_config.Vibrance?.ToString() ?? "unchanged"} ({_config.VibranceMethod})");
+        _configBroken = !configOk;
 
         // Captures each monitor's normal ramp before it first writes to it, so
         // "restore" always means "back to how the user had it".
@@ -81,19 +76,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
             tarkovWindow: () => _watcher?.TargetWindow ?? 0,
             timeout: () => ApplyTimeout);
         _applier.ApplyFailed += OnApplyFailed;
+        _applier.StartupCheckPassed += OnStartupCheckPassed;
 
         _vibrance = new VibranceApplier(
             new VibranceChooser(new NvidiaVibrance(), new WindowsColorFilter(), () => _config.VibranceMethod),
             Path.Combine(AppContext.BaseDirectory, "active-vibrance.json"),
-            wantedLevel: () => ShouldShowTarkovColors() && !_config.IdentityTestMode && !_vibranceFailed
-                ? LimitVibrance(_config.Vibrance)
-                : null,
+            wantedLevel: () => ShouldShowTarkovColors() ? LimitVibrance(_config.Vibrance) : null,
             tarkovWindow: () => _watcher?.TargetWindow ?? 0,
             // The first call also starts NVIDIA's library, so allow a bit more.
             timeout: () => TimeSpan.FromMilliseconds(Math.Max(_config.ApplyTimeoutMilliseconds, 3000)));
-        _vibrance.Failed += OnVibranceFailed;
+        // Any error closes the app, vibrance included.
+        _vibrance.Failed += OnApplyFailed;
         _vibrance.TimedOut += OnApplyFailed;
-        _vibrance.CheckFailed += OnApplyFailed; // a failed self-test stops everything, like a stuck call
+        _vibrance.CheckFailed += OnApplyFailed;
 
         // Invisible window that owns the hotkeys. Its events arrive on the UI thread.
         _hotkeyWindow = new HotkeyWindow();
@@ -123,9 +118,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("Edit presets...", null, (_, _) => OpenPresetEditor());
         menu.Items.Add("Reload config", null, (_, _) => ReloadConfig());
         menu.Items.Add("Restore default gamma now", null, (_, _) => RestoreNow());
-        var testModeItem = new ToolStripMenuItem("Turn off test mode") { Visible = _config.IdentityTestMode };
-        testModeItem.Click += (_, _) => TurnOffTestMode();
-        menu.Items.Add(testModeItem);
         var onOffItem = new ToolStripMenuItem(BuildOnOffText());
         onOffItem.Click += (_, _) =>
         {
@@ -142,7 +134,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             statusItem.Text = BuildStatusText();
             FillPresetsMenu(presetsItem);
-            testModeItem.Visible = _config.IdentityTestMode; // Reload config can turn it back on
             startupItem.Checked = IsStartupOn();
             onOffItem.Text = BuildOnOffText();
             onOffItem.Enabled = !_switch.HasFailed; // only a restart clears a failure
@@ -152,10 +143,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _watcher = new ForegroundWatcher(_config.ProcessName);
         _watcher.FocusChanged += OnFocusChanged;
 
-        // First check: captures the normal ramp, and cleans up after a crash.
-        // Writes nothing if the display is already normal.
+        // Nothing changes until every monitor passes this check: its normal ramp
+        // is written back and read again. Also captures the normal ramps and
+        // cleans up after a crash. A failure closes the app.
+        Logger.Log("Checking every monitor before allowing changes.");
         _applier.Start();
-        _applier.Request("startup", force: false);
+        _applier.RequestStartupCheck();
         _vibrance.Start();
         _vibrance.Request();
         _watcher.Start();
@@ -180,7 +173,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (!configOk)
         {
             _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
-                "config.json has an error, so the app is in test mode (no visible change). Fix the file, then choose Reload config.",
+                "config.json has an error, so nothing will change on screen. Fix the file, then choose Reload config.",
                 ToolTipIcon.Warning);
         }
         else if (_valuesTooStrong)
@@ -199,7 +192,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         TimeSpan.FromMilliseconds(Math.Max(_config.ApplyTimeoutMilliseconds, 250));
 
     private bool ShouldShowTarkovColors() =>
-        _tarkovCurrentlyFocused && _switch.AllowsChanges && !_exiting;
+        _checkPassed && !_configBroken && _tarkovCurrentlyFocused && _switch.AllowsChanges && !_exiting;
 
     private static int? LimitVibrance(int? level) => level == null ? null : Math.Clamp(level.Value, 0, 100);
 
@@ -208,9 +201,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         double used = GammaRampBuilder.LimitBrightness(_config.Brightness);
         if (used != _config.Brightness)
             Logger.Log($"Brightness {_config.Brightness} is outside the allowed range. Using {used}.");
-
-        _valuesTooStrong = false;
-        if (_config.IdentityTestMode) return GammaRampBuilder.Build(1.0, 0.0, 1.0);
 
         _valuesTooStrong = !GammaRampBuilder.TryBuildAllowed(_config.Gamma, _config.Brightness, _config.Contrast, out var ramp);
         if (_valuesTooStrong)
@@ -227,7 +217,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         // Kept short on purpose: NotifyIcon.Text throws if the tooltip is too
         // long. The longest result here is well under the strictest limit (63).
-        string mode = _config.IdentityTestMode ? " [TEST MODE]" : "";
+        string mode = _configBroken ? " [config error]" : !_checkPassed ? " [checking]" : "";
         string state = _switch.HasFailed ? "STOPPED, restart app"
             : _switch.IsOff ? "off"
             : _tarkovCurrentlyFocused ? "active"
@@ -267,41 +257,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private string BuildStatusText()
     {
-        if (_config.IdentityTestMode)
-            return "Values: test mode (no change)";
+        if (_configBroken)
+            return "config.json has an error: fix it, then Reload config";
+        if (!_checkPassed && !_switch.HasFailed)
+            return "Checking your display...";
 
         string name = _config.FindActivePreset()?.Name ?? "Custom";
         return $"{name}: Gamma {_config.Gamma:0.###}, Brightness {GammaRampBuilder.LimitBrightness(_config.Brightness):0.###}, Contrast {_config.Contrast:0.###}" +
                (LimitVibrance(_config.Vibrance) is { } vibrance ? $", Vibrance {vibrance}%" : "") +
                (_valuesTooStrong ? " (too strong, not used)" : "");
-    }
-
-    /// <summary>
-    /// Ends test mode right away and remembers that. Shown only while test mode
-    /// is on, which also gives anyone updating from 1.0 (whose config.json
-    /// still says true) a way out without editing the file. No restart is
-    /// needed: each monitor's self-test runs before its first real change.
-    /// </summary>
-    private void TurnOffTestMode()
-    {
-        if (!_config.IdentityTestMode) return; // nothing to do
-
-        if (!Config.TryLoad(out var onDisk, out string error))
-        {
-            ShowConfigError(error); // saving now would wipe the user's settings
-            return;
-        }
-        onDisk.IdentityTestMode = false;
-        onDisk.Save();
-        _config.IdentityTestMode = false;
-
-        _applier.SetTarkovRamp(BuildTarkovRamp());
-        _applier.Request("test mode turned off", force: _tarkovCurrentlyFocused);
-        _vibrance.Request();
-        Logger.Log("Test mode turned off from the tray menu, now and for later starts.");
-        _trayIcon.Text = BuildTrayText();
-        _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
-            "Test mode is off. Your values apply the next time Tarkov is in front.", ToolTipIcon.Info);
     }
 
     private string BuildOnOffText()
@@ -403,54 +367,93 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     /// <summary>
-    /// A failed or hung display call is what caused real problems before, so trip
-    /// the kill switch rather than keep trying. This also counts while the app is
-    /// turned off, so it can't be turned back on after a failed restore.
-    /// Called on a background thread.
+    /// Every monitor passed the startup check, so changes are allowed now.
+    /// Called on the gamma thread.
+    /// </summary>
+    private void OnStartupCheckPassed()
+    {
+        _checkPassed = true;
+        _vibrance.Request();
+        PostToUi(() => _trayIcon.Text = BuildTrayText());
+        // The gamma thread goes on to bring the display up to date by itself.
+    }
+
+    /// <summary>
+    /// Any failed or hung display call, gamma or vibrance, at startup or later:
+    /// put colors back to normal, tell the user to report it, and close. A
+    /// failed or hung call is what caused real problems before, so the app
+    /// never carries on after one. Called on a background thread.
     /// </summary>
     private void OnApplyFailed(string reason)
     {
         if (_exiting) return;
-        if (!_switch.Fail()) return; // already stopped; the watchdog keeps retrying neutral
-        EngageKillSwitch(reason);
-    }
-
-    /// <summary>
-    /// Vibrance is an extra, so if the system refuses it, carry on with gamma only.
-    /// Called on the vibrance thread. The watchdog keeps trying to restore.
-    /// </summary>
-    private void OnVibranceFailed(string reason)
-    {
-        if (_vibranceFailed || _exiting) return;
-        _vibranceFailed = true;
-        Logger.Log($"Vibrance turned off until restart: {reason}.");
-        _vibrance.Request();
-        PostToUi(() => _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
-            "Vibrance could not be changed, so it is off until you restart the app. Gamma still works. " +
-            "If colors look too strong, exit the app, then check Digital vibrance in NVIDIA Control Panel.",
-            ToolTipIcon.Warning));
-    }
-
-    /// <summary>
-    /// May be called from any thread and never blocks. Once the switch has failed the
-    /// Tarkov ramp can't be chosen again, and the neutral ramp is the next write.
-    /// </summary>
-    private void EngageKillSwitch(string reason)
-    {
-        Logger.Log($"KILL SWITCH ENGAGED (reason: {reason}). Forcing neutral ramp and disabling further Tarkov-ramp applies until restart.");
+        if (!_switch.Fail()) return; // already handling an error
+        Logger.Log($"KILL SWITCH ENGAGED (reason: {reason}). Restoring normal colors, then closing.");
         _applier.Request($"kill switch: {reason}", force: true);
         _vibrance.Request();
-        PostToUi(() =>
+        PostToUi(() => ShowErrorAndClose(reason));
+    }
+
+    private void ShowErrorAndClose(string reason)
+    {
+        if (_exiting) return;
+        _trayIcon.Text = BuildTrayText();
+
+        // The restore was asked for already; wait for it so the message can say how it went.
+        bool restored = _applier.RequestAndWait("restore before closing", ApplyTimeout) &
+                        _vibrance.RequestAndWait(ApplyTimeout);
+        Logger.Log(restored ? "Normal colors confirmed before closing." : "WARNING: could not confirm normal colors before closing.");
+
+        var report = new TaskDialogButton("Open an issue on GitHub") { AllowCloseDialog = false };
+        report.Click += (_, _) => OpenInShell(BuildIssueUrl(reason));
+        var log = new TaskDialogButton("Show debug.log") { AllowCloseDialog = false };
+        log.Click += (_, _) => OpenInShell("explorer.exe", $"/select,\"{Logger.LogPath}\"");
+        var close = new TaskDialogButton("Close");
+
+        TaskDialog.ShowDialog(new TaskDialogPage
         {
-            _trayIcon.Text = BuildTrayText();
-            // A self-test may already have written once, so don't promise the
-            // monitor was left untouched, and keep the recovery keys in view.
-            string text = reason.Contains("self-test")
-                ? $"Your display didn't pass the check before the first change ({reason}). " +
-                  "The app stopped and put colors back to normal. If the screen goes black, press Win+Ctrl+Shift+B."
-                : $"Kill switch engaged ({reason}). Display forced to normal. Restart the app to re-enable.";
-            _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster", text, ToolTipIcon.Warning);
-        });
+            Caption = "Tarkov Gamma Adjuster",
+            Heading = "A display error occurred, so the app will close",
+            Text = $"Error: {reason}{Environment.NewLine}{Environment.NewLine}" +
+                   (restored
+                       ? "Your colors have been put back to normal."
+                       : "The app couldn't confirm your colors are back to normal. If they look wrong, restart your PC.") +
+                   $"{Environment.NewLine}{Environment.NewLine}Please open an issue on GitHub and attach debug.log, so this can be fixed. " +
+                   "If your screen goes black, press Win+Ctrl+Shift+B.",
+            Icon = TaskDialogIcon.Error,
+            Buttons = { report, log, close },
+            DefaultButton = report,
+        }, TaskDialogStartupLocation.CenterScreen);
+
+        ExitApplication();
+    }
+
+    private static string BuildIssueUrl(string reason)
+    {
+        string title = $"Display error: {reason}";
+        string body = $"**What were you doing when it happened?**{Environment.NewLine}{Environment.NewLine}{Environment.NewLine}" +
+                      $"**Error:** {reason}{Environment.NewLine}" +
+                      $"**App version:** {Application.ProductVersion}{Environment.NewLine}" +
+                      $"**Windows:** {Environment.OSVersion.Version}{Environment.NewLine}{Environment.NewLine}" +
+                      "Please attach debug.log (from the app's folder) by dragging it into this box.";
+        return "https://github.com/scoolice/TarkovGammaAdjuster/issues/new" +
+               $"?title={Uri.EscapeDataString(title)}&body={Uri.EscapeDataString(body)}";
+    }
+
+    private static void OpenInShell(string target, string? arguments = null)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target)
+            {
+                Arguments = arguments ?? "",
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Could not open {target}: {ex.Message}");
+        }
     }
 
     private void RestoreNow()
@@ -489,7 +492,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            string note = _config.IdentityTestMode ? " (test mode)"
+            string note = _configBroken ? " (config error)"
+                : !_checkPassed ? " (checking display)"
                 : !_switch.AllowsChanges ? " (off)"
                 : _valuesTooStrong ? " (too strong, not used)"
                 : "";
@@ -568,7 +572,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _presetEditor = new PresetEditor(_config.GetUsablePresets(), _config.FindActivePreset, _config.IdentityTestMode, SavePresets);
+        _presetEditor = new PresetEditor(_config.GetUsablePresets(), _config.FindActivePreset, SavePresets);
         _presetEditor.FormClosed += (_, _) => _presetEditor = null;
         _presetEditor.Show();
         _presetEditor.Activate();
@@ -611,8 +615,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        bool wasIdentityMode = _config.IdentityTestMode;
-
         _config.Gamma = fresh.Gamma;
         _config.Brightness = fresh.Brightness;
         _config.Contrast = fresh.Contrast;
@@ -620,7 +622,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _config.VibranceMethod = fresh.VibranceMethod;
         _config.Presets = fresh.Presets;
         _config.ShowPresetName = fresh.ShowPresetName;
-        _config.IdentityTestMode = fresh.IdentityTestMode;
         _config.WatchdogIntervalSeconds = fresh.WatchdogIntervalSeconds;
         _config.ApplyTimeoutMilliseconds = fresh.ApplyTimeoutMilliseconds;
 
@@ -632,7 +633,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
 
         _applier.SetTarkovRamp(BuildTarkovRamp());
-        Logger.Log($"Config reloaded. ProcessName='{_config.ProcessName}', IdentityTestMode={_config.IdentityTestMode} (was {wasIdentityMode}).");
+        _configBroken = false;
+        _applier.Request("config reloaded", force: false);
+        _vibrance.Request();
+        Logger.Log($"Config reloaded. ProcessName='{_config.ProcessName}'.");
         if (_valuesTooStrong) ShowTooStrongMessage();
         else _trayIcon.ShowBalloonTip(1500, "Tarkov Gamma Adjuster", "Config reloaded.", ToolTipIcon.Info);
         _trayIcon.Text = BuildTrayText();

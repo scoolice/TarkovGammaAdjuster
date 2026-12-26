@@ -20,18 +20,23 @@ internal static class OnOffTests
         private readonly GammaApplier _gammaApplier;
         private readonly VibranceApplier _vibranceApplier;
         private volatile bool _focused;
+        private volatile bool _checkPassed;
 
-        public FakeApp()
+        public FakeApp(Action<FakeApp>? setUp = null) // setUp runs before the startup check
         {
-            bool ShouldShow() => _focused && Switch.AllowsChanges;
+            bool ShouldShow() => _checkPassed && _focused && Switch.AllowsChanges;
             _gammaApplier = new GammaApplier(Gamma, new RampMarkerStore(NewTempFile()), Tarkov, ShouldShow, () => 1,
                 () => TimeSpan.FromMilliseconds(300));
             _gammaApplier.ApplyFailed += OnFailed;
+            _gammaApplier.StartupCheckPassed += () => { _checkPassed = true; _vibranceApplier!.Request(); };
             _vibranceApplier = new VibranceApplier(Vibrance, NewTempFile(), () => ShouldShow() ? 80 : null, () => 1,
                 () => TimeSpan.FromSeconds(2));
+            _vibranceApplier.Failed += OnFailed; // any error closes the app
             _vibranceApplier.TimedOut += OnFailed;
             _vibranceApplier.CheckFailed += OnFailed;
+            setUp?.Invoke(this);
             _gammaApplier.Start();
+            _gammaApplier.RequestStartupCheck();
             _vibranceApplier.Start();
         }
 
@@ -90,10 +95,9 @@ internal static class OnOffTests
     private static void FailedSelfTest()
     {
         // The gamma driver keeps something else than what was written.
-        var app = new FakeApp();
-        app.Gamma.Keeps = ramp => { var kept = GammaRampBuilder.Build(1, 0, 1); kept.Red[128] ^= 0x4000; return kept; };
+        var app = new FakeApp(a => a.Gamma.Keeps = ramp => { var kept = GammaRampBuilder.Build(1, 0, 1); kept.Red[128] ^= 0x4000; return kept; });
         app.Focus(true);
-        Check("gamma self-test fails: stopped once", Until(() => app.Switch.HasFailed) && app.Stops == 1);
+        Check("gamma self-test fails: stopped once", Until(() => app.Stops == 1) && app.Switch.HasFailed);
         Check("gamma self-test fails: vibrance never set either", Until(() => app.Vibrance.Level["D2"] == 50) &&
                                                                !app.Vibrance.Log.Any(w => w.Level == 80));
         app.TurnOn();
@@ -101,10 +105,9 @@ internal static class OnOffTests
         Check("gamma self-test fails: End can't undo it", !app.Switch.AllowsChanges);
 
         // The vibrance driver keeps something else.
-        app = new FakeApp();
-        app.Vibrance.Keeps = level => level + 1;
+        app = new FakeApp(a => a.Vibrance.Keeps = level => level + 1);
         app.Focus(true);
-        Check("vibrance self-test fails: stopped once", Until(() => app.Switch.HasFailed) && app.Stops == 1);
+        Check("vibrance self-test fails: stopped once", Until(() => app.Stops == 1) && app.Switch.HasFailed);
         Check("vibrance self-test fails: gamma back to normal",
             Until(() => GammaRampBuilder.Matches(app.Gamma["D2"], GammaRampBuilder.Build(1, 0, 1), 0)));
     }
@@ -152,7 +155,7 @@ internal static class OnOffTests
         app.Focus(true);
         app.Gamma.Refuse = true;
         app.TurnOff();
-        Check("restore refused after Home: stopped, once", Until(() => app.Switch.HasFailed) && app.Stops == 1);
+        Check("restore refused after Home: stopped, once", Until(() => app.Stops == 1) && app.Switch.HasFailed);
         app.Gamma.Refuse = false;
         app.Watchdog();
         Check("the regular check finishes the restore", app.ShowsNormal);

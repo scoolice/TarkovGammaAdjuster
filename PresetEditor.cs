@@ -37,7 +37,7 @@ internal sealed class PresetEditor : Form
     private bool _loading; // true while filling the fields, so that isn't taken for an edit
     private bool _unsaved;
 
-    public PresetEditor(IEnumerable<Preset> presets, Func<Preset?> getActive, bool testMode, SaveHandler save)
+    public PresetEditor(IEnumerable<Preset> presets, Func<Preset?> getActive, SaveHandler save)
     {
         _getActive = getActive;
         _save = save;
@@ -71,9 +71,7 @@ internal sealed class PresetEditor : Form
             _list.SelectedIndex = Math.Max(0, Rows.ToList().FindIndex(r => r.Saved == active));
         ShowSelected();
 
-        ShowMessage(testMode
-            ? "Test mode is on, so presets won't change the game until you turn it off."
-            : "Save and use, then click into Tarkov to see it. This window can stay open.");
+        ShowMessage("Save and use, then click into Tarkov to see it. This window can stay open.");
     }
 
     private IEnumerable<Row> Rows => _list.Items.Cast<Row>();

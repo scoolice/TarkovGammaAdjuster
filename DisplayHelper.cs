@@ -10,6 +10,10 @@ internal sealed record DisplayTarget(string DeviceName, string MonitorId);
 
 internal static class DisplayHelper
 {
+    /// <summary>Every display that's part of the desktop right now.</summary>
+    public static IReadOnlyList<DisplayTarget> ListActive() =>
+        Enumerate(null, 0).Where(IsActive).Select(a => new DisplayTarget(a.DeviceName, GetMonitorId(a.DeviceName))).ToList();
+
     /// <summary>
     /// The current primary display, or null if there is none right now. Never
     /// falls back to the generic "DISPLAY" name, which was in use when the

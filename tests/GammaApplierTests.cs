@@ -6,7 +6,7 @@ internal static class GammaApplierTests
 {
     public static void Run()
     {
-        CheckWith("test mode", GammaRampBuilder.Build(1, 0, 1));
+        CheckWith("a no-op ramp", GammaRampBuilder.Build(1, 0, 1));
         CheckWith("tiny values", GammaRampBuilder.Build(1.05, 0.01, 1.02));
         CheckWith("real values", GammaRampBuilder.Build(1.6, 0.02, 1.05));
 

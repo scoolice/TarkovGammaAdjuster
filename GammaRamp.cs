@@ -126,6 +126,7 @@ internal interface IDisplayGamma
     DisplayTarget? FindPrimary();
     DisplayTarget? FindForWindow(nint hwnd);
     string? FindDeviceByMonitor(string monitorId);
+    IReadOnlyList<DisplayTarget> ListActive(); // every monitor that's on, for the startup check
     NativeMethods.RAMP? Read(string deviceName); // null = could not read
     bool Write(string deviceName, NativeMethods.RAMP ramp);
 }
@@ -133,6 +134,8 @@ internal interface IDisplayGamma
 internal sealed class Win32DisplayGamma : IDisplayGamma
 {
     public DisplayTarget? FindPrimary() => DisplayHelper.FindPrimary();
+
+    public IReadOnlyList<DisplayTarget> ListActive() => DisplayHelper.ListActive();
 
     public DisplayTarget? FindForWindow(nint hwnd) => DisplayHelper.FindForWindow(hwnd);
 

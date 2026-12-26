@@ -81,13 +81,75 @@ internal static class SelfTestTests
 
     public static void Run()
     {
+        StartupCheck();
         GammaPasses();
         GammaFails();
         GammaAfterACrash();
         VibrancePasses();
         VibranceFails();
         VibranceAfterACrash();
-        TestModeSetting();
+        NoTestModeSetting();
+    }
+
+    private static void StartupCheck()
+    {
+        // Passes: every monitor gets its normal ramp written back, nothing else, and changes unlock.
+        var rig = new GammaRig();
+        int passed = 0;
+        rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
+        rig.Applier.RequestStartupCheck();
+        Check("startup: every monitor checked, then unlocked", Until(() => passed == 1) &&
+              rig.Display.Log.Select(w => w.Device).OrderBy(d => d).SequenceEqual(["D1", "D2", "D3"]) &&
+              rig.Display.Log.All(w => GammaRampBuilder.Matches(w.Ramp, Normal, 0)) && rig.Failures == 0);
+        rig.Focus(true);
+        Check("startup: no second check on Tarkov's monitor", rig.Display.Writes == 4 && rig.Shows(Tarkov) && passed == 1);
+
+        // Fails: stops, never unlocks, and isn't retried, so the display is written to only once.
+        rig = new GammaRig();
+        passed = 0;
+        rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
+        rig.Display.Keeps = ramp => { var kept = ramp; kept.Red = (ushort[])ramp.Red.Clone(); kept.Red[128] ^= 0x4000; return kept; };
+        rig.Applier.RequestStartupCheck();
+        Check("startup: a monitor kept something else: stopped", Until(() => rig.Failures >= 1) &&
+              rig.FirstReason.Contains("self-test") && passed == 0);
+        int writes = rig.Display.Writes;
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        Check("startup: a failed check isn't retried", passed == 0 && rig.Display.Writes <= writes + 1);
+
+        // Can't read the current ramp: nothing is guessed and written over the user's calibration.
+        rig = new GammaRig();
+        rig.Display.ReadFails = true;
+        rig.Applier.RequestStartupCheck();
+        Check("startup: can't read: stopped without writing", Until(() => rig.Failures >= 1) &&
+              rig.FirstReason.Contains("read") && rig.Display.Writes == 0);
+
+        rig = new GammaRig();
+        rig.Display.Refuse = true;
+        rig.Applier.RequestStartupCheck();
+        Check("startup: refused: stopped", Until(() => rig.Failures >= 1) && rig.FirstReason.Contains("refused"));
+
+        // A crash left Tarkov's ramp on D2: the check writes the saved normal ramp, a repair.
+        string marker = NewTempFile();
+        new RampMarkerStore(marker).Save(new RampMarker("m2", Normal, Tarkov));
+        rig = new GammaRig(marker);
+        rig.Display["D2"] = Tarkov;
+        rig.Applier.RequestStartupCheck();
+        rig.Applier.RequestAndWait("settle", LongWait);
+        Check("startup: crash leftover repaired by the check", rig.Failures == 0 && rig.Shows(Normal) &&
+              !rig.Display.Log.Any(w => GammaRampBuilder.Matches(w.Ramp, Tarkov, 0)) && !File.Exists(marker));
+
+        // No monitors yet (Windows still starting): wait, then check once they appear.
+        rig = new GammaRig();
+        passed = 0;
+        rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
+        var all = new Dictionary<string, string>(rig.Display.Connected);
+        rig.Display.Connected.Clear();
+        rig.Applier.RequestStartupCheck();
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        Check("startup: no monitors yet: waits", passed == 0 && rig.Failures == 0 && rig.Display.Writes == 0);
+        foreach (var m in all) rig.Display.Connected[m.Key] = m.Value;
+        rig.Applier.Request("watchdog", force: false);
+        Check("startup: then checks when they appear", Until(() => passed == 1) && rig.Failures == 0);
     }
 
     private static void GammaPasses()
@@ -106,11 +168,6 @@ internal static class SelfTestTests
         rig.Focus(true);
         Check("gamma: a new monitor gets its own check", rig.Display.Log.Any(w => w.Device == "D3" &&
               GammaRampBuilder.Matches(w.Ramp, Normal, 0)) && rig.Failures == 0);
-
-        // Test mode's no-op ramp still goes through the check, so it exercises this code.
-        var testMode = new GammaRig(tarkov: Normal);
-        testMode.Focus(true);
-        Check("gamma: test mode runs the check too", testMode.Display.Log.Count == 2 && testMode.Failures == 0);
     }
 
     private static void GammaFails()
@@ -227,13 +284,14 @@ internal static class SelfTestTests
         Check("vibrance: crash leftover: own level after tabbing out", rig.Display.Level["D2"] == 55 && !File.Exists(marker));
     }
 
-    private static void TestModeSetting()
+    private static void NoTestModeSetting()
     {
-        Check("test mode: off for new installs", !new Config().IdentityTestMode &&
-              !JsonSerializer.Deserialize<Config>("{}")!.IdentityTestMode);
-        Check("test mode: a 1.0 config.json still turns it on", JsonSerializer.Deserialize<Config>("""{"IdentityTestMode":true}""")!.IdentityTestMode);
+        // A 1.0 config.json says "IdentityTestMode": true. It must still load, and the key does nothing.
+        var old = JsonSerializer.Deserialize<Config>("""{"IdentityTestMode":true,"Gamma":1.5}""")!;
+        Check("test mode: a 1.0 config.json still loads", old.Gamma == 1.5);
+        Check("test mode: no such setting any more", typeof(Config).GetProperty("IdentityTestMode") == null);
         string shipped = File.ReadAllText(Path.Combine(FindRepo(), "config.json"));
-        Check("test mode: the shipped config.json has it off", !JsonSerializer.Deserialize<Config>(shipped)!.IdentityTestMode);
+        Check("test mode: not in the shipped config.json", !shipped.Contains("IdentityTestMode"));
     }
 
     private static string FindRepo()

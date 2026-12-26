@@ -8,7 +8,7 @@ namespace TarkovGammaAdjuster;
 /// </summary>
 internal static class Logger
 {
-    private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "debug.log");
+    public static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "debug.log");
     private static readonly string OldLogPath = Path.Combine(AppContext.BaseDirectory, "debug.old.log");
     private const long MaxBytes = 1_000_000;
     private static readonly object Lock = new();

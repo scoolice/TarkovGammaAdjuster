@@ -73,7 +73,7 @@ internal static class PresetTests
 
         public EditorRig()
         {
-            _editor = new PresetEditor(Config.GetUsablePresets(), Config.FindActivePreset, testMode: false, OnSave)
+            _editor = new PresetEditor(Config.GetUsablePresets(), Config.FindActivePreset, OnSave)
             {
                 StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000), ShowInTaskbar = false
             };
