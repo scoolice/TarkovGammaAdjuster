@@ -1,0 +1,8 @@
+# Build output (also holds debug.log and the live config.json)
+bin/
+obj/
+
+# Editor / local
+.vs/
+*.user
+*.log

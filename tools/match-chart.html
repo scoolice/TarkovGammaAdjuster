@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curve matching chart</title>
+<style>
+  /* The page must stay pure black so it doesn't affect how dark patches look. */
+  body { margin: 0; background: #000; color: #999; font: 16px/1.5 "Segoe UI", sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 32px 24px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+  h2 { font-size: 17px; font-weight: 600; margin: 36px 0 4px; }
+  p { margin: 0 0 14px; max-width: 70ch; }
+  #dark { display: grid; grid-template-columns: repeat(auto-fill, minmax(68px, 1fr)); gap: 14px; }
+  #dark button { border: 0; background: none; color: #777; font: inherit; font-size: 14px; padding: 0; cursor: pointer; }
+  #dark span { display: block; height: 64px; margin-bottom: 4px; }
+  #dark button[aria-pressed="true"] { color: #fff; text-decoration: underline; }
+  #match { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 28px; }
+  canvas { display: block; width: 240px; height: 240px; }
+  input { width: 240px; margin: 12px 0 0; }
+  :focus-visible { outline: 2px solid #888; outline-offset: 3px; }
+  output { display: block; color: #ddd; font-size: 18px; user-select: all; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Curve matching chart</h1>
+  <p>Use this on your main monitor, with browser zoom at 100%.</p>
+
+  <h2>1. Darkest patch you can see</h2>
+  <p>Click the lowest-numbered patch you can tell apart from the black background.</p>
+  <div id="dark"></div>
+
+  <h2>2. Make the squares disappear</h2>
+  <p>Sit back or squint so the fine lines blur together. Move each slider until the center square blends into the lines around it. Arrow keys move one step.</p>
+  <div id="match"></div>
+
+  <h2>3. Send this line</h2>
+  <output id="result"></output>
+</main>
+<script>
+const patterns = [
+  { name: "A", white: 1, period: 4 }, // 25% white lines
+  { name: "B", white: 1, period: 2 }, // 50%
+  { name: "C", white: 3, period: 4 }, // 75%
+];
+let darkest = "not picked";
+
+function showResult() {
+  document.getElementById("result").textContent =
+    `darkest ${darkest}, ` + patterns.map(p => `${p.name} ${p.value}`).join(", ");
+}
+
+const dark = document.getElementById("dark");
+for (let level = 2; level <= 48; level += 2) {
+  const button = document.createElement("button");
+  button.setAttribute("aria-pressed", "false");
+  button.innerHTML = `<span style="background:rgb(${level},${level},${level})"></span>${level}`;
+  button.onclick = () => {
+    dark.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+    darkest = level;
+    showResult();
+  };
+  dark.append(button);
+}
+
+for (const p of patterns) {
+  p.value = 128;
+  const box = document.createElement("div");
+  box.innerHTML = `<canvas></canvas><input type="range" min="0" max="255" value="128" aria-label="Square ${p.name}"><div></div>`;
+  document.getElementById("match").append(box);
+  const [canvas, slider, text] = box.children;
+
+  p.draw = () => {
+    // Draw in real screen pixels, or the lines would be blurred by scaling.
+    const size = Math.round(240 * devicePixelRatio);
+    canvas.width = canvas.height = size;
+    canvas.style.width = canvas.style.height = size / devicePixelRatio + "px";
+    const c = canvas.getContext("2d");
+    c.fillStyle = "#000";
+    c.fillRect(0, 0, size, size);
+    c.fillStyle = "#fff";
+    for (let y = 0; y < size; y += p.period) c.fillRect(0, y, size, p.white);
+    c.fillStyle = `rgb(${p.value},${p.value},${p.value})`;
+    const edge = Math.round(size * 0.3);
+    c.fillRect(edge, edge, size - 2 * edge, size - 2 * edge);
+    text.textContent = `${p.name}: ${p.value}`;
+  };
+  slider.oninput = () => { p.value = Number(slider.value); p.draw(); showResult(); };
+  p.draw();
+}
+addEventListener("resize", () => patterns.forEach(p => p.draw()));
+showResult();
+</script>
+</body>
+</html>

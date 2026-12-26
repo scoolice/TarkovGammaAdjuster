@@ -1,0 +1,9 @@
+{
+  "ProcessName": "EscapeFromTarkov",
+  "Gamma": 1.35,
+  "Brightness": 0.06,
+  "Contrast": 1.15,
+  "IdentityTestMode": true,
+  "WatchdogIntervalSeconds": 5,
+  "ApplyTimeoutMilliseconds": 1500
+}

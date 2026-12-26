@@ -1,0 +1,341 @@
+namespace TarkovGammaAdjuster;
+
+/// <summary>
+/// The only place that writes to the display. One background thread does all the
+/// work, so two writes can never overlap or finish in the wrong order.
+///
+/// Callers don't pass in a ramp. They call Request ("something changed, check
+/// again") and the worker asks shouldUseTarkovRamp what should be showing right
+/// before it writes. If a driver call hangs, requests made meanwhile are handled
+/// as soon as it returns, so a late Tarkov write is always followed by a restore.
+/// </summary>
+internal sealed class GammaApplier
+{
+    private enum Outcome { UpToDate, Written, Skipped, Failed }
+
+    private sealed record TintedDisplay(DisplayTarget Target, NativeMethods.RAMP Neutral);
+
+    private readonly IDisplayGamma _display;
+    private readonly RampMarkerStore _markerStore;
+    private readonly Func<bool> _shouldUseTarkovRamp;
+    private readonly Func<nint> _tarkovWindow;
+    private readonly Func<TimeSpan> _timeout;
+
+    private readonly object _lock = new();
+    // Guarded by _lock:
+    private NativeMethods.RAMP _tarkovRamp;
+    private long _requested;
+    private long _completed;
+    private bool _force;
+    private string _reason = "";
+    private bool _lastSucceeded;
+    private long _guardId; // id of the native call in progress, 0 = none
+    private long _nextGuardId;
+
+    // Only touched by the worker thread:
+    private readonly Dictionary<string, NativeMethods.RAMP> _neutralByMonitor = new();
+    private RampMarker? _marker;
+    private TintedDisplay? _tinted; // display that may currently show the Tarkov ramp
+    private string? _lastDeviceName;
+    private bool _loggedNoDisplay;
+
+    /// <summary>A call failed or timed out. Raised on a background thread.</summary>
+    public event Action<string>? ApplyFailed;
+
+    public GammaApplier(IDisplayGamma display, RampMarkerStore markerStore,
+        NativeMethods.RAMP tarkovRamp, Func<bool> shouldUseTarkovRamp, Func<nint> tarkovWindow,
+        Func<TimeSpan> timeout)
+    {
+        _display = display;
+        _markerStore = markerStore;
+        _tarkovRamp = tarkovRamp;
+        _shouldUseTarkovRamp = shouldUseTarkovRamp;
+        _tarkovWindow = tarkovWindow;
+        _timeout = timeout;
+    }
+
+    public void Start()
+    {
+        new Thread(WorkerLoop) { IsBackground = true, Name = "GammaRampApply" }.Start();
+    }
+
+    public void SetTarkovRamp(NativeMethods.RAMP ramp)
+    {
+        lock (_lock) _tarkovRamp = ramp;
+    }
+
+    /// <summary>
+    /// Asks the worker to bring the display to the correct state. Never blocks.
+    /// Without force, it only writes if the display doesn't already match.
+    /// </summary>
+    public void Request(string reason, bool force) => Enqueue(reason, force);
+
+    /// <summary>Like a forced Request, but waits. Returns false on failure or timeout.</summary>
+    public bool RequestAndWait(string reason, TimeSpan maxWait)
+    {
+        long id = Enqueue(reason, force: true);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        lock (_lock)
+        {
+            while (_completed < id)
+            {
+                var left = maxWait - clock.Elapsed;
+                if (left <= TimeSpan.Zero) return false;
+                Monitor.Wait(_lock, left);
+            }
+            return _lastSucceeded;
+        }
+    }
+
+    private long Enqueue(string reason, bool force)
+    {
+        lock (_lock)
+        {
+            // Don't let a routine check hide the reason of a waiting forced request.
+            if (force || !_force) _reason = reason;
+            _force |= force;
+            _requested++;
+            Monitor.PulseAll(_lock);
+            return _requested;
+        }
+    }
+
+    private void WorkerLoop()
+    {
+        _marker = _markerStore.Load();
+
+        while (true)
+        {
+            long id;
+            bool force;
+            string reason;
+            lock (_lock)
+            {
+                while (_completed == _requested) Monitor.Wait(_lock);
+                id = _requested;
+                force = _force;
+                reason = _reason;
+                _force = false;
+            }
+
+            Outcome outcome;
+            try
+            {
+                outcome = BringDisplayUpToDate(force, reason);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Gamma worker threw: {ex}");
+                outcome = Outcome.Failed;
+            }
+
+            lock (_lock)
+            {
+                _completed = id;
+                _lastSucceeded = outcome is Outcome.UpToDate or Outcome.Written;
+                if (!_lastSucceeded && !_force)
+                {
+                    // The write is still owed: the next watchdog check does it.
+                    _force = true;
+                    _reason = $"retry of: {reason.Replace("retry of: ", "")}";
+                }
+                Monitor.PulseAll(_lock);
+            }
+
+            if (outcome == Outcome.Failed) RaiseFailed("apply failed");
+        }
+    }
+
+    private Outcome BringDisplayUpToDate(bool force, string reason)
+    {
+        bool useTarkov = _shouldUseTarkovRamp();
+
+        // Looked up every time, because Windows can rename displays after a
+        // driver reset (seen in the logs: DISPLAY1 became DISPLAY6), and Tarkov's
+        // window can move to another monitor.
+        var display = useTarkov ? FindTarkovDisplay() : FindDisplayToRestore();
+        if (display == null)
+        {
+            // Happens briefly while displays are being reconfigured. Writing to a
+            // guessed device is not safe, so wait for the next watchdog check.
+            if (!_loggedNoDisplay)
+                Logger.Log(useTarkov
+                    ? "Can't tell which display Tarkov is on right now. Not writing; will check again."
+                    : "No display to restore found right now. Not writing; will check again.");
+            _loggedNoDisplay = true;
+            return Outcome.Skipped;
+        }
+        _loggedNoDisplay = false;
+
+        if (display.DeviceName != _lastDeviceName)
+        {
+            Logger.Log($"Target display: '{display.DeviceName}' (was '{_lastDeviceName ?? "none"}'), monitor '{display.MonitorId}'" +
+                       $"{(useTarkov ? ", where Tarkov is" : "")}.");
+            if (_lastDeviceName != null) force = true;
+            _lastDeviceName = display.DeviceName;
+        }
+
+        // If the Tarkov ramp is on another monitor (Tarkov moved, or Windows
+        // renumbered things), put that one back to normal first.
+        if (!RestorePreviousMonitor(display)) return Outcome.Failed;
+
+        var current = Guarded("ramp read", () => _display.Read(display.DeviceName));
+        var neutral = GetNeutral(display.MonitorId, current);
+
+        NativeMethods.RAMP target;
+        lock (_lock) target = useTarkov ? _tarkovRamp : neutral;
+
+        if (!force && current != null && GammaRampBuilder.Matches(current.Value, target))
+        {
+            if (!useTarkov) MarkNeutralShown();
+            return Outcome.UpToDate;
+        }
+
+        if (useTarkov)
+        {
+            // Saved BEFORE the write, so a crash at any later point is recoverable.
+            if (_marker == null || _marker.MonitorId != display.MonitorId ||
+                !GammaRampBuilder.Matches(_marker.Applied, target, tolerance: 0))
+            {
+                _marker = new RampMarker(display.MonitorId, neutral, target);
+                _markerStore.Save(_marker);
+            }
+            _tinted = new TintedDisplay(display, neutral);
+
+            // Focus may have been lost, or the kill switch pressed, since the check above.
+            if (!_shouldUseTarkovRamp()) return Outcome.Skipped;
+        }
+
+        bool ok = Guarded("ramp write", () => _display.Write(display.DeviceName, target));
+        if (!ok) return Outcome.Failed;
+
+        Logger.Log($"Wrote {(useTarkov ? "Tarkov" : "neutral")} ramp to {display.DeviceName} ({reason}).");
+        if (!useTarkov) MarkNeutralShown();
+        return Outcome.Written;
+    }
+
+    /// <summary>The display Tarkov's window is on, or null if that can't be told for sure.</summary>
+    private DisplayTarget? FindTarkovDisplay()
+    {
+        nint window = _tarkovWindow();
+        return Guarded("display lookup", () => _display.FindForWindow(window));
+    }
+
+    /// <summary>
+    /// Where the normal ramp should go: the monitor that may be showing the Tarkov
+    /// ramp (this session, or left over from a crash), otherwise the primary.
+    /// </summary>
+    private DisplayTarget? FindDisplayToRestore()
+    {
+        string? monitorId = _tinted?.Target.MonitorId ?? _marker?.MonitorId;
+        if (monitorId != null)
+        {
+            string? device = Guarded("display lookup", () => _display.FindDeviceByMonitor(monitorId));
+            if (device != null) return new DisplayTarget(device, monitorId);
+
+            // Unplugged or turned off. Windows resets a monitor's ramp when it
+            // comes back, so there's nothing left to restore on it.
+            Logger.Log($"Monitor '{monitorId}' that had the Tarkov ramp is no longer connected. Nothing to restore there.");
+            _tinted = null;
+        }
+        return Guarded("display lookup", _display.FindPrimary);
+    }
+
+    /// <summary>
+    /// If the Tarkov ramp is showing on a different monitor than the one about to
+    /// be written (Tarkov's window moved, or the displays changed), puts that
+    /// monitor back to normal first.
+    /// </summary>
+    private bool RestorePreviousMonitor(DisplayTarget display)
+    {
+        if (_tinted == null || _tinted.Target.MonitorId == display.MonitorId) return true;
+
+        var old = _tinted;
+        string? oldDevice = Guarded("display lookup", () => _display.FindDeviceByMonitor(old.Target.MonitorId));
+        if (oldDevice != null && oldDevice != display.DeviceName)
+        {
+            if (!Guarded("ramp write", () => _display.Write(oldDevice, old.Neutral))) return false;
+            Logger.Log($"Tarkov ramp moved off {oldDevice}. Restored its neutral ramp.");
+        }
+        _tinted = null;
+        return true;
+    }
+
+    /// <summary>The user's normal ramp for a monitor, captured the first time we see it.</summary>
+    private NativeMethods.RAMP GetNeutral(string monitorId, NativeMethods.RAMP? current)
+    {
+        if (_neutralByMonitor.TryGetValue(monitorId, out var known)) return known;
+
+        NativeMethods.RAMP neutral;
+        if (current == null)
+        {
+            Logger.Log("Could not read the current ramp. Using a plain identity ramp as neutral.");
+            neutral = GammaRampBuilder.Build(1.0, 0.0, 1.0);
+        }
+        else if (_marker != null && _marker.MonitorId == monitorId && GammaRampBuilder.Matches(current.Value, _marker.Applied))
+        {
+            // What's on screen is our own Tarkov ramp, left over from a crash.
+            // Capturing it would make it "normal", so use the saved one.
+            Logger.Log("Display still shows a leftover Tarkov ramp. Using the saved neutral ramp.");
+            neutral = _marker.Neutral;
+        }
+        else
+        {
+            neutral = current.Value;
+        }
+
+        _neutralByMonitor[monitorId] = neutral;
+        return neutral;
+    }
+
+    private void MarkNeutralShown()
+    {
+        _tinted = null;
+        if (_marker == null) return;
+        _marker = null;
+        _markerStore.Clear();
+    }
+
+    /// <summary>
+    /// Runs one display call with a time limit. A stuck native call can't be
+    /// stopped safely, so on timeout this reports the failure (which trips the
+    /// kill switch) and the worker stays here until the call returns.
+    /// </summary>
+    private T Guarded<T>(string what, Func<T> nativeCall)
+    {
+        var timeout = _timeout();
+        long id;
+        lock (_lock) id = _guardId = ++_nextGuardId;
+
+        using var timer = new System.Threading.Timer(_ =>
+        {
+            lock (_lock)
+            {
+                if (_guardId != id) return; // finished just in time
+            }
+            Logger.Log($"CRITICAL: {what} did not return within {timeout.TotalSeconds:0.#}s. Possible driver hang.");
+            RaiseFailed($"{what} timed out");
+        }, null, timeout, Timeout.InfiniteTimeSpan);
+
+        try
+        {
+            return nativeCall();
+        }
+        finally
+        {
+            lock (_lock) _guardId = 0;
+        }
+    }
+
+    private void RaiseFailed(string reason)
+    {
+        try
+        {
+            ApplyFailed?.Invoke(reason);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"ApplyFailed handler threw: {ex}");
+        }
+    }
+}
