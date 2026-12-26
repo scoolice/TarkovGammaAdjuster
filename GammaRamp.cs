@@ -88,6 +88,19 @@ internal static class GammaRampBuilder
     }
 
     /// <summary>
+    /// Builds the ramp, or the normal one if Windows might refuse it. Returns false
+    /// in that case. The preset editor already stops such values, but config.json
+    /// can be edited by hand.
+    /// </summary>
+    public static bool TryBuildAllowed(double gamma, double brightness, double contrast, out NativeMethods.RAMP ramp)
+    {
+        ramp = Build(gamma, brightness, contrast);
+        if (IsWithinWindowsLimit(ramp)) return true;
+        ramp = Build(1.0, 0.0, 1.0);
+        return false;
+    }
+
+    /// <summary>
     /// Compares ramps. The default tolerance (under 1% of full scale) allows for
     /// drivers that round the values they hand back.
     /// </summary>

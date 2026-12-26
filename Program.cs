@@ -42,6 +42,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private volatile bool _vibranceFailed; // a change was refused: leave vibrance alone until restart
     private volatile bool _tarkovCurrentlyFocused;
     private readonly OnOffSwitch _switch = new(); // off by the user (reversible) or by a failure (until restart)
+    private bool _valuesTooStrong; // Windows might refuse the current values, so the normal ramp is used instead
     private volatile bool _exiting;
     private readonly System.Windows.Forms.Timer _quickCheckTimer = new() { Interval = 200 };
     private readonly MonitorMoveDetector _moveDetector = new();
@@ -182,6 +183,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 "config.json has an error, so the app is in test mode (no visible change). Fix the file, then choose Reload config.",
                 ToolTipIcon.Warning);
         }
+        else if (_valuesTooStrong)
+        {
+            ShowTooStrongMessage();
+        }
     }
 
     private static Icon LoadIcon()
@@ -204,10 +209,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (used != _config.Brightness)
             Logger.Log($"Brightness {_config.Brightness} is outside the allowed range. Using {used}.");
 
-        return _config.IdentityTestMode
-            ? GammaRampBuilder.Build(1.0, 0.0, 1.0)
-            : GammaRampBuilder.Build(_config.Gamma, _config.Brightness, _config.Contrast);
+        _valuesTooStrong = false;
+        if (_config.IdentityTestMode) return GammaRampBuilder.Build(1.0, 0.0, 1.0);
+
+        _valuesTooStrong = !GammaRampBuilder.TryBuildAllowed(_config.Gamma, _config.Brightness, _config.Contrast, out var ramp);
+        if (_valuesTooStrong)
+            Logger.Log($"Gamma {_config.Gamma}, Brightness {_config.Brightness}, Contrast {_config.Contrast} is too strong and Windows may refuse it. Using normal gamma instead.");
+        return ramp;
     }
+
+    private void ShowTooStrongMessage() =>
+        _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
+            "These values are too strong and Windows may refuse them, so gamma stays normal. " +
+            "Pick another preset, or lower them in Edit presets.", ToolTipIcon.Warning);
 
     private string BuildTrayText()
     {
@@ -258,7 +272,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         string name = _config.FindActivePreset()?.Name ?? "Custom";
         return $"{name}: Gamma {_config.Gamma:0.###}, Brightness {GammaRampBuilder.LimitBrightness(_config.Brightness):0.###}, Contrast {_config.Contrast:0.###}" +
-               (LimitVibrance(_config.Vibrance) is { } vibrance ? $", Vibrance {vibrance}%" : "");
+               (LimitVibrance(_config.Vibrance) is { } vibrance ? $", Vibrance {vibrance}%" : "") +
+               (_valuesTooStrong ? " (too strong, not used)" : "");
     }
 
     private string BuildIdentityToggleText()
@@ -473,7 +488,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            string note = _config.IdentityTestMode ? " (test mode)" : _switch.AllowsChanges ? "" : " (off)";
+            string note = _config.IdentityTestMode ? " (test mode)"
+                : !_switch.AllowsChanges ? " (off)"
+                : _valuesTooStrong ? " (too strong, not used)"
+                : "";
             nint window = _watcher.TargetWindow;
             var screen = window != 0 && NativeMethods.IsWindow(window) ? Screen.FromHandle(window) : Screen.PrimaryScreen;
             if (screen != null) _presetPopup.ShowText(name + note, screen.Bounds);
@@ -520,6 +538,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         // Only forced in-game: anywhere else the normal ramp is already showing.
         _applier.Request($"preset '{preset.Name}'", force: _tarkovCurrentlyFocused);
         _vibrance.Request();
+        if (_valuesTooStrong) ShowTooStrongMessage();
         Logger.Log($"Preset '{preset.Name}' selected: Gamma={preset.Gamma}, Brightness={preset.Brightness}, Contrast={preset.Contrast}, Vibrance={preset.Vibrance?.ToString() ?? "unchanged"}.");
 
         // Remember the choice. Start from the file so other edits in it are kept.
@@ -613,7 +632,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         _applier.SetTarkovRamp(BuildTarkovRamp());
         Logger.Log($"Config reloaded. ProcessName='{_config.ProcessName}', IdentityTestMode={_config.IdentityTestMode} (was {wasIdentityMode}).");
-        _trayIcon.ShowBalloonTip(1500, "Tarkov Gamma Adjuster", "Config reloaded.", ToolTipIcon.Info);
+        if (_valuesTooStrong) ShowTooStrongMessage();
+        else _trayIcon.ShowBalloonTip(1500, "Tarkov Gamma Adjuster", "Config reloaded.", ToolTipIcon.Info);
         _trayIcon.Text = BuildTrayText();
     }
 
