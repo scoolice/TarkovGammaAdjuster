@@ -42,6 +42,15 @@ internal sealed class GammaApplier
     private string? _failure; // why the current update failed, for the message
     private volatile bool _startupCheckPending; // set by RequestStartupCheck, cleared on pass or failure
     private bool _loggedNoDisplayToCheck;
+    private System.Diagnostics.Stopwatch? _startupCheckClock; // started by the first attempt
+    private readonly HashSet<string> _loggedUnreadable = new();
+    private volatile bool _timedOut; // a call in this update went past the time limit (already reported)
+
+    /// <summary>
+    /// How long the startup check keeps retrying monitors it can't read yet,
+    /// for example while Windows is still starting at sign-in.
+    /// </summary>
+    public TimeSpan StartupRetryWindow { get; init; } = TimeSpan.FromSeconds(15);
 
     /// <summary>A call failed or timed out. Raised on a background thread.</summary>
     public event Action<string>? ApplyFailed;
@@ -139,6 +148,7 @@ internal sealed class GammaApplier
 
             Outcome outcome;
             _failure = null;
+            _timedOut = false;
             try
             {
                 outcome = BringDisplayUpToDate(force, reason);
@@ -224,6 +234,13 @@ internal sealed class GammaApplier
         // ramp left over from a crash is never mistaken for the normal one.
         if (useTarkov && !_checkedMonitors.Contains(display.MonitorId))
         {
+            if (current == null)
+            {
+                // Tarkov's monitor must always pass, and a guessed ramp must never be written.
+                _failure = $"self-test: could not read {display.DeviceName}'s current ramp (Tarkov's monitor)";
+                Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
+                return Outcome.Failed;
+            }
             if (!SelfTest(display, neutral)) return Outcome.Failed;
             current = neutral; // what the self-test just put on screen
         }
@@ -269,15 +286,21 @@ internal sealed class GammaApplier
     private bool SelfTest(DisplayTarget display, NativeMethods.RAMP neutral)
     {
         string where = display.DeviceName;
-        if (!Guarded("ramp write", () => _display.Write(where, neutral)))
+        bool written = Guarded("ramp write", () => _display.Write(where, neutral));
+        var readBack = written && !_timedOut ? Guarded("ramp read", () => _display.Read(where)) : null;
+        if (_timedOut)
+        {
+            _failure = $"self-test: a call to {where} timed out";
+        }
+        else if (!written)
         {
             _failure = $"self-test: {where} refused a write of its normal ramp";
         }
-        else if (Guarded("ramp read", () => _display.Read(where)) is not { } readBack)
+        else if (readBack == null)
         {
             _failure = $"self-test: could not read {where} back after writing its normal ramp";
         }
-        else if (!GammaRampBuilder.Matches(readBack, neutral))
+        else if (!GammaRampBuilder.Matches(readBack.Value, neutral))
         {
             _failure = $"self-test: {where} kept a different ramp than the one written";
         }
@@ -293,42 +316,64 @@ internal sealed class GammaApplier
     }
 
     /// <summary>
-    /// The self-test on every connected monitor. Any failure is final: the
-    /// check isn't retried, so a failing display is written to only once.
+    /// The self-test on every connected monitor. A monitor that can't be read
+    /// is never written to: it's retried for StartupRetryWindow, then skipped
+    /// (it can't show Tarkov's colors either, since its first change needs a
+    /// pass). A monitor that takes a write must keep it. A failure is final:
+    /// the check stops there and isn't retried, so a failing display is written
+    /// to only once.
     /// </summary>
     private Outcome RunStartupCheck()
     {
+        _startupCheckClock ??= System.Diagnostics.Stopwatch.StartNew();
+        bool stillWaiting = _startupCheckClock.Elapsed < StartupRetryWindow;
+
         var displays = Guarded("display lookup", _display.ListActive);
+        if (_timedOut) return StopStartupCheck();
         if (displays.Count == 0)
         {
-            // Can happen while Windows is still starting up. The watchdog asks again.
-            if (!_loggedNoDisplayToCheck) Logger.Log("No monitors found for the startup check yet. Will check again.");
-            _loggedNoDisplayToCheck = true;
-            return Outcome.Skipped;
+            if (stillWaiting)
+            {
+                // Can happen while Windows is still starting up. The watchdog asks again.
+                if (!_loggedNoDisplayToCheck) Logger.Log("No monitors found for the startup check yet. Will check again.");
+                _loggedNoDisplayToCheck = true;
+                return Outcome.Skipped;
+            }
+            _failure = "self-test: no monitors found";
+            Logger.Log($"Self-test FAILED: {_failure}.");
+            return StopStartupCheck();
         }
 
+        var unreadable = new List<string>();
         foreach (var display in displays)
         {
             if (_checkedMonitors.Contains(display.MonitorId)) continue;
 
             var current = Guarded("ramp read", () => _display.Read(display.DeviceName));
+            if (_timedOut) return StopStartupCheck();
             if (current == null)
             {
                 // Don't guess a normal ramp and write it over the user's calibration.
-                _failure = $"self-test: could not read {display.DeviceName}'s current ramp";
-                Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
-                _startupCheckPending = false;
-                return Outcome.Failed;
+                unreadable.Add(display.DeviceName);
+                if (_loggedUnreadable.Add(display.MonitorId))
+                    Logger.Log($"Can't read {display.DeviceName}'s ramp. Not writing to it{(stillWaiting ? "; will check again" : "")}.");
+                continue;
             }
-            if (!SelfTest(display, GetNeutral(display.MonitorId, current)))
-            {
-                _startupCheckPending = false;
-                return Outcome.Failed;
-            }
+            if (!SelfTest(display, GetNeutral(display.MonitorId, current))) return StopStartupCheck();
+        }
+
+        if (unreadable.Count > 0 && stillWaiting) return Outcome.Skipped; // the watchdog asks again
+        if (_checkedMonitors.Count == 0)
+        {
+            _failure = "self-test: no monitor's ramp could be read";
+            Logger.Log($"Self-test FAILED: {_failure}.");
+            return StopStartupCheck();
         }
 
         _startupCheckPending = false;
-        Logger.Log($"Startup check passed on {displays.Count} monitor(s). Changes are allowed now.");
+        Logger.Log($"Startup check passed on {_checkedMonitors.Count} monitor(s)" +
+                   (unreadable.Count > 0 ? $", skipped {string.Join(", ", unreadable)} (can't be read, so never written to)" : "") +
+                   ". Changes are allowed now.");
         try
         {
             StartupCheckPassed?.Invoke();
@@ -338,6 +383,13 @@ internal sealed class GammaApplier
             Logger.Log($"StartupCheckPassed handler threw: {ex}");
         }
         return Outcome.Written;
+    }
+
+    private Outcome StopStartupCheck()
+    {
+        _startupCheckPending = false;
+        _failure ??= "self-test: a display call timed out";
+        return Outcome.Failed;
     }
 
     /// <summary>The display Tarkov's window is on, or null if that can't be told for sure.</summary>
@@ -439,6 +491,7 @@ internal sealed class GammaApplier
             {
                 if (_guardId != id) return; // finished just in time
             }
+            _timedOut = true;
             Logger.Log($"CRITICAL: {what} did not return within {timeout.TotalSeconds:0.#}s. Possible driver hang.");
             RaiseFailed($"{what} timed out");
         }, null, timeout, Timeout.InfiniteTimeSpan);

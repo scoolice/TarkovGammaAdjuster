@@ -41,8 +41,11 @@ More detail in [If your display goes black](#if-your-display-goes-black-or-shows
 - **Startup check**: when the app starts, nothing changes until every
   connected monitor passes a check: its normal ramp is written back (no
   visible change, or a repair if a crash left Tarkov's ramp on screen), read
-  again and compared. A monitor connected later gets the same check before
-  its first change, and so does vibrance. A pass only shows that your display
+  again and compared. A monitor whose ramp can't be read at all (some USB or
+  virtual displays) is never written to: the app retries it for about 15
+  seconds, in case Windows is still starting, then skips it. Tarkov's colors
+  are never shown on a skipped monitor. A monitor connected later gets the
+  same check before its first change, and so does vibrance. A pass only shows that your display
   driver responds; it can't show that stronger values are safe. A failed
   check counts as an error (see Errors), and the check has already written
   once by then.
@@ -62,6 +65,9 @@ More detail in [If your display goes black](#if-your-display-goes-black-or-shows
   gamma or vibrance, at startup or mid-game, the app puts colors back to
   normal and shows a message, then closes. The message has buttons to open
   a GitHub issue and to show `debug.log`: please report it and attach the log.
+  The log holds the app's settings, your monitors' model IDs and what the app
+  did, with times. It doesn't name other programs you use, and your Windows
+  user folder is replaced with `%USERPROFILE%`.
 
 ## ⚠️ Disclaimer: the Windows color filter changes all your monitors
 

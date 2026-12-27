@@ -45,6 +45,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly OnOffSwitch _switch = new(); // off by the user (reversible) or by a failure (until restart)
     private bool _valuesTooStrong; // Windows might refuse the current values, so the normal ramp is used instead
     private volatile bool _exiting;
+    private int _exitStarted; // 1 once ExitApplication has begun, so it can only run once
     private readonly System.Windows.Forms.Timer _quickCheckTimer = new() { Interval = 200 };
     private readonly MonitorMoveDetector _moveDetector = new();
     private readonly PresetPopup _presetPopup = new();
@@ -397,6 +398,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void ShowErrorAndClose(string reason)
     {
         if (_exiting) return;
+        try
+        {
+            ShowErrorDialog(reason);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Error dialog failed: {ex.Message}");
+        }
+        finally
+        {
+            ExitApplication(); // always, even if the dialog failed; does nothing if Exit was chosen meanwhile
+        }
+    }
+
+    private void ShowErrorDialog(string reason)
+    {
         _trayIcon.Text = BuildTrayText();
 
         // The restore was asked for already; wait for it so the message can say how it went.
@@ -419,13 +436,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
                        ? "Your colors have been put back to normal."
                        : "The app couldn't confirm your colors are back to normal. If they look wrong, restart your PC.") +
                    $"{Environment.NewLine}{Environment.NewLine}Please open an issue on GitHub and attach debug.log, so this can be fixed. " +
-                   "If your screen goes black, press Win+Ctrl+Shift+B.",
+                   "The log holds the app's settings, your monitors' model IDs and what the app did, with times. " +
+                   "It doesn't name other programs or your Windows user." +
+                   $"{Environment.NewLine}{Environment.NewLine}If your screen goes black, press Win+Ctrl+Shift+B.",
             Icon = TaskDialogIcon.Error,
             Buttons = { report, log, close },
             DefaultButton = report,
         }, TaskDialogStartupLocation.CenterScreen);
-
-        ExitApplication();
     }
 
     private static string BuildIssueUrl(string reason)
@@ -644,6 +661,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void ExitApplication()
     {
+        // The tray menu still works while the error dialog is open, so Exit
+        // there and then Close in the dialog would otherwise run this twice.
+        if (Interlocked.Exchange(ref _exitStarted, 1) == 1) return;
         Logger.Log("Exiting — restoring neutral ramp.");
         _exiting = true;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;

@@ -22,11 +22,11 @@ internal static class SelfTestTests
         public int Failures;
         public string FirstReason = ""; // later failures (a refused restore) don't overwrite it
 
-        public GammaRig(string? marker = null, double timeoutSeconds = 2, NativeMethods.RAMP? tarkov = null)
+        public GammaRig(string? marker = null, double timeoutSeconds = 2, NativeMethods.RAMP? tarkov = null, double retrySeconds = 0)
         {
             Marker = marker ?? NewTempFile();
             Applier = new GammaApplier(Display, new RampMarkerStore(Marker), tarkov ?? Tarkov, () => Focused, () => 1,
-                () => TimeSpan.FromSeconds(timeoutSeconds));
+                () => TimeSpan.FromSeconds(timeoutSeconds)) { StartupRetryWindow = TimeSpan.FromSeconds(retrySeconds) };
             Applier.ApplyFailed += reason =>
             {
                 Interlocked.CompareExchange(ref FirstReason, reason, ""); // before counting, so a check never sees it missing
@@ -112,9 +112,10 @@ internal static class SelfTestTests
         rig.Applier.RequestStartupCheck();
         Check("startup: a monitor kept something else: stopped", Until(() => rig.Failures >= 1) &&
               rig.FirstReason.Contains("self-test") && passed == 0);
-        int writes = rig.Display.Writes;
         rig.Applier.RequestAndWait("watchdog", LongWait);
-        Check("startup: a failed check isn't retried", passed == 0 && rig.Display.Writes <= writes + 1);
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        // The restore goes to the primary (D2); the check itself would write D1 again.
+        Check("startup: a failed check isn't retried", passed == 0 && rig.Display.Log.Count(w => w.Device == "D1") == 1);
 
         // Can't read the current ramp: nothing is guessed and written over the user's calibration.
         rig = new GammaRig();
@@ -139,7 +140,7 @@ internal static class SelfTestTests
               !rig.Display.Log.Any(w => GammaRampBuilder.Matches(w.Ramp, Tarkov, 0)) && !File.Exists(marker));
 
         // No monitors yet (Windows still starting): wait, then check once they appear.
-        rig = new GammaRig();
+        rig = new GammaRig(retrySeconds: 30);
         passed = 0;
         rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
         var all = new Dictionary<string, string>(rig.Display.Connected);
@@ -150,6 +151,73 @@ internal static class SelfTestTests
         foreach (var m in all) rig.Display.Connected[m.Key] = m.Value;
         rig.Applier.Request("watchdog", force: false);
         Check("startup: then checks when they appear", Until(() => passed == 1) && rig.Failures == 0);
+
+        StartupCheckHangs();
+        StartupCheckSkipsUnreadable();
+    }
+
+    private static void StartupCheckHangs()
+    {
+        // The first monitor's write hangs past the time limit. When it returns, the check must stop there.
+        var rig = new GammaRig(timeoutSeconds: 0.3);
+        int passed = 0;
+        rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
+        rig.Display.NotStuck.Reset();
+        rig.Applier.RequestStartupCheck();
+        Check("startup: stuck call: stopped by the time limit", Until(() => rig.Failures >= 1) && rig.FirstReason.Contains("timed out"));
+        rig.Display.NotStuck.Set();
+        rig.Applier.RequestAndWait("settle", LongWait);
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        Check("startup: stuck call: the check doesn't go on to the other monitors",
+              passed == 0 && !rig.Display.Log.Any(w => w.Device == "D3"));
+    }
+
+    private static void StartupCheckSkipsUnreadable()
+    {
+        // D3 can't be read (say a USB display without gamma): never written, retried, then skipped.
+        var rig = new GammaRig(retrySeconds: 0.5);
+        int passed = 0;
+        rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
+        lock (rig.Display.Unreadable) rig.Display.Unreadable.Add("D3");
+        rig.Applier.RequestStartupCheck();
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        Check("startup: unreadable monitor: waits at first", passed == 0 && rig.Failures == 0);
+        Thread.Sleep(600);
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        Check("startup: unreadable monitor: skipped after the wait, never written", passed == 1 && rig.Failures == 0 &&
+              !rig.Display.Log.Any(w => w.Device == "D3"));
+        rig.Focus(true);
+        Check("startup: the others still work", rig.Shows(Tarkov));
+        rig.Display.TarkovIsOn = "D3";
+        rig.Focus(true);
+        Check("startup: Tarkov on the unreadable monitor: stopped, still never written",
+              Until(() => rig.Failures >= 1) && rig.FirstReason.Contains("Tarkov's monitor") &&
+              !rig.Display.Log.Any(w => w.Device == "D3"));
+
+        // Readable again within the wait (Windows finished starting): all three pass.
+        rig = new GammaRig(retrySeconds: 30);
+        passed = 0;
+        rig.Applier.StartupCheckPassed += () => Interlocked.Increment(ref passed);
+        lock (rig.Display.Unreadable) rig.Display.Unreadable.Add("D3");
+        rig.Applier.RequestStartupCheck();
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        lock (rig.Display.Unreadable) rig.Display.Unreadable.Clear();
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        Check("startup: readable within the wait: all checked", passed == 1 &&
+              rig.Display.Log.Any(w => w.Device == "D3") && rig.Failures == 0);
+
+        // Nothing readable at all, even after the wait: stopped, nothing written.
+        rig = new GammaRig(retrySeconds: 0.3);
+        rig.Display.ReadFails = true;
+        rig.Applier.RequestStartupCheck();
+        Thread.Sleep(400);
+        rig.Applier.Request("watchdog", force: false);
+        Check("startup: nothing readable after the wait: stopped, nothing written",
+              Until(() => rig.Failures >= 1) && rig.Display.Writes == 0);
+
+        Check("log: the user's folder is hidden",
+              !Logger.HidePrivate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\x\\config.json")
+                     .Contains(Environment.UserName, StringComparison.OrdinalIgnoreCase));
     }
 
     private static void GammaPasses()

@@ -96,7 +96,9 @@ public sealed class ForegroundWatcher : IDisposable
 
         bool nowFocused = string.Equals(processName, TargetProcessName, StringComparison.OrdinalIgnoreCase);
 
-        Logger.Log($"{source} -> process='{processName ?? "(null)"}' pid={pid} matchesTarget={nowFocused}");
+        // Only Tarkov is named: the log may be attached to a public issue, and
+        // which other programs someone uses is none of anyone's business.
+        Logger.Log($"{source} -> {(nowFocused ? $"process='{processName}'" : "another program")} matchesTarget={nowFocused}");
 
         // Set before FocusChanged fires, so the write it triggers sees this window.
         if (nowFocused) _targetWindow = hwnd;

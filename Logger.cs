@@ -5,6 +5,10 @@ namespace TarkovGammaAdjuster;
 /// this is the easiest way to see what's actually happening at runtime.
 /// Writes to debug.log next to the exe. At 1 MB that becomes debug.old.log
 /// (replacing the last one) and a new file is started.
+///
+/// People are asked to attach this file to a public GitHub issue, so it must
+/// not name other programs or the Windows user: callers log only Tarkov's
+/// name, and the user's folder is hidden in anything logged here.
 /// </summary>
 internal static class Logger
 {
@@ -12,6 +16,7 @@ internal static class Logger
     private static readonly string OldLogPath = Path.Combine(AppContext.BaseDirectory, "debug.old.log");
     private const long MaxBytes = 1_000_000;
     private static readonly object Lock = new();
+    private static readonly string UserFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     public static void Log(string message)
     {
@@ -20,13 +25,22 @@ internal static class Logger
             lock (Lock)
             {
                 StartNewFileIfFull();
-                File.AppendAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}");
+                File.AppendAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {HidePrivate(message)}{Environment.NewLine}");
             }
         }
         catch
         {
             // Best-effort logging only — never let logging itself crash the app.
         }
+    }
+
+    /// <summary>Replaces the user's folder (it contains their Windows name) in a message.</summary>
+    public static string HidePrivate(string message)
+    {
+        if (UserFolder.Length == 0) return message;
+        message = message.Replace(UserFolder, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+        // Also the other spelling Windows uses in some messages: C:/Users/name.
+        return message.Replace(UserFolder.Replace('\\', '/'), "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void StartNewFileIfFull()
