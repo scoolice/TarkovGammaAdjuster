@@ -43,6 +43,30 @@ internal static class Logger
         return message.Replace(UserFolder.Replace('\\', '/'), "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Deletes logs from versions that named every program the user switched to
+    /// (1.0 did), so they can't end up in a public issue. Called once at startup.
+    /// </summary>
+    public static void DeleteLogsNamingPrograms()
+    {
+        lock (Lock)
+        {
+            foreach (string path in new[] { LogPath, OldLogPath })
+            {
+                try
+                {
+                    // Only those versions wrote a process id after the program's name.
+                    if (File.Exists(path) && File.ReadLines(path).Any(line => line.Contains("' pid=") && line.Contains("matchesTarget=")))
+                        File.Delete(path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Probably open in another program. The next start tries again.
+                }
+            }
+        }
+    }
+
     private static void StartNewFileIfFull()
     {
         try

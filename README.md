@@ -67,7 +67,8 @@ More detail in [If your display goes black](#if-your-display-goes-black-or-shows
   a GitHub issue and to show `debug.log`: please report it and attach the log.
   The log holds the app's settings, your monitors' model IDs and what the app
   did, with times. It doesn't name other programs you use, and your Windows
-  user folder is replaced with `%USERPROFILE%`.
+  user folder is replaced with `%USERPROFILE%`. Logs from 1.0 did name other
+  programs, so they are deleted when the new version starts.
 
 ## ⚠️ Disclaimer: the Windows color filter changes all your monitors
 

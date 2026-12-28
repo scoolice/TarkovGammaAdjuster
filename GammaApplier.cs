@@ -227,6 +227,16 @@ internal sealed class GammaApplier
             return Outcome.UpToDate;
         }
 
+        // Tarkov's monitor must always pass the self-test, and that needs a ramp to
+        // compare with. Comes before GetNeutral, which would remember a guessed
+        // normal ramp that the restore would then write over the user's calibration.
+        if (useTarkov && current == null && !_checkedMonitors.Contains(display.MonitorId))
+        {
+            _failure = $"self-test: could not read {display.DeviceName}'s current ramp (Tarkov's monitor)";
+            Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
+            return Outcome.Failed;
+        }
+
         var neutral = GetNeutral(display.MonitorId, current);
 
         // Before the first Tarkov change to a monitor this session, check that
@@ -234,13 +244,6 @@ internal sealed class GammaApplier
         // ramp left over from a crash is never mistaken for the normal one.
         if (useTarkov && !_checkedMonitors.Contains(display.MonitorId))
         {
-            if (current == null)
-            {
-                // Tarkov's monitor must always pass, and a guessed ramp must never be written.
-                _failure = $"self-test: could not read {display.DeviceName}'s current ramp (Tarkov's monitor)";
-                Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
-                return Outcome.Failed;
-            }
             if (!SelfTest(display, neutral)) return Outcome.Failed;
             current = neutral; // what the self-test just put on screen
         }

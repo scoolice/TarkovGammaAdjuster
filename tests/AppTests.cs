@@ -96,6 +96,17 @@ internal static class AppTests
         File.WriteAllText(log, new string('x', Full));
         using (new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) Logger.Log("three");
         Check("log: keeps writing if the file is open elsewhere", File.ReadAllText(log).TrimEnd().EndsWith("three"));
+
+        // Logs from 1.0 name other programs, so they go. Logs from this version stay.
+        const string OldLine = "[2026-12-26 13:23:34.646] Foreground changed -> process='chrome' pid=34624 matchesTarget=False";
+        File.WriteAllText(log, OldLine);
+        File.WriteAllText(old, OldLine);
+        Logger.DeleteLogsNamingPrograms();
+        Check("log: old logs that name programs are deleted", !File.Exists(log) && !File.Exists(old));
+        Logger.Log("Foreground changed -> another program matchesTarget=False");
+        Logger.Log("Foreground changed -> process='EscapeFromTarkov' matchesTarget=True");
+        Logger.DeleteLogsNamingPrograms();
+        Check("log: logs from this version are kept", File.Exists(log));
         File.Delete(log);
         File.Delete(old);
     }

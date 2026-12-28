@@ -194,6 +194,17 @@ internal static class SelfTestTests
               Until(() => rig.Failures >= 1) && rig.FirstReason.Contains("Tarkov's monitor") &&
               !rig.Display.Log.Any(w => w.Device == "D3"));
 
+        // The same on the main monitor, which is also where the restore goes: no guessed ramp is written there.
+        rig = new GammaRig();
+        lock (rig.Display.Unreadable) rig.Display.Unreadable.Add("D2");
+        rig.Applier.RequestStartupCheck();
+        rig.Applier.RequestAndWait("watchdog", LongWait);
+        rig.Focus(true);
+        bool stopped = Until(() => rig.Failures >= 1);
+        rig.Applier.RequestAndWait("restore", LongWait);
+        Check("startup: Tarkov on an unreadable main monitor: stopped, still never written",
+              stopped && !rig.Display.Log.Any(w => w.Device == "D2"));
+
         // Readable again within the wait (Windows finished starting): all three pass.
         rig = new GammaRig(retrySeconds: 30);
         passed = 0;

@@ -16,6 +16,7 @@ internal static class Program
             return;
         }
 
+        Logger.DeleteLogsNamingPrograms();
         ApplicationConfiguration.Initialize();
         Application.Run(new TrayApplicationContext());
     }
