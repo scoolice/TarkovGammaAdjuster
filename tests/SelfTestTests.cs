@@ -19,6 +19,7 @@ internal static class SelfTestTests
         public readonly string Marker;
         public readonly GammaApplier Applier;
         public volatile bool Focused;
+        public volatile bool Preview;
         public int Failures;
         public string FirstReason = ""; // later failures (a refused restore) don't overwrite it
 
@@ -26,7 +27,7 @@ internal static class SelfTestTests
         {
             Marker = marker ?? NewTempFile();
             Applier = new GammaApplier(Display, new RampMarkerStore(Marker), tarkov ?? Tarkov, () => Focused, () => 1,
-                () => TimeSpan.FromSeconds(timeoutSeconds)) { StartupRetryWindow = TimeSpan.FromSeconds(retrySeconds) };
+                () => TimeSpan.FromSeconds(timeoutSeconds)) { StartupRetryWindow = TimeSpan.FromSeconds(retrySeconds), IsPreview = () => Preview };
             Applier.ApplyFailed += reason =>
             {
                 Interlocked.CompareExchange(ref FirstReason, reason, ""); // before counting, so a check never sees it missing
@@ -88,6 +89,7 @@ internal static class SelfTestTests
         VibrancePasses();
         VibranceFails();
         VibranceAfterACrash();
+        PreviewSafety();
         NoTestModeSetting();
     }
 
@@ -361,6 +363,55 @@ internal static class SelfTestTests
               rig.Display.Log.Count == 2 && rig.Display.Log[0] == ("D2", 55) && rig.Display.Level["D2"] == 30 && rig.Stops == 0);
         rig.Want(null);
         Check("vibrance: crash leftover: own level after tabbing out", rig.Display.Level["D2"] == 55 && !File.Exists(marker));
+    }
+
+    private static void PreviewSafety()
+    {
+        // An unreadable monitor: with Tarkov on it that's an error, but a preview just doesn't show.
+        var rig = new GammaRig { Preview = true };
+        lock (rig.Display.Unreadable) rig.Display.Unreadable.Add("D2");
+        rig.Focus(true);
+        Check("preview: unreadable monitor: no error, never written", rig.Failures == 0 && rig.Display.Writes == 0);
+
+        // Preview on D3, then the game on D2.
+        rig = new GammaRig { Preview = true };
+        rig.Display.TarkovIsOn = "D3";
+        rig.Focus(true);
+        bool previewed = GammaRampBuilder.Matches(rig.Display["D3"], Tarkov, 0);
+        rig.Preview = false;
+        rig.Display.TarkovIsOn = "D2";
+        rig.Focus(true);
+        Check("preview: moves to the game's monitor and leaves the other normal", previewed && rig.Shows(Tarkov) &&
+              GammaRampBuilder.Matches(rig.Display["D3"], Normal, 0));
+
+        // Dragging: the app died after saving the next step but before writing it,
+        // so the screen still shows the step before. That must not become "normal".
+        rig = new GammaRig();
+        rig.Focus(true);
+        var next = GammaRampBuilder.Build(1.6, 0.02, 1.05);
+        rig.Applier.SetTarkovRamp(next);
+        rig.Display.Refuse = true;
+        rig.Applier.RequestAndWait("next step", LongWait);
+        string copy = NewTempFile();
+        File.Copy(rig.Marker, copy);
+        var leftover = rig.Display["D2"];
+        rig = new GammaRig(copy);
+        rig.Display["D2"] = leftover;
+        rig.Applier.RequestStartupCheck();
+        rig.Applier.RequestAndWait("settle", LongWait);
+        Check("crash between two steps: gamma repaired", GammaRampBuilder.Matches(leftover, Tarkov, 0) && rig.Shows(Normal) && rig.Failures == 0);
+
+        string marker = NewTempFile();
+        File.WriteAllText(marker, JsonSerializer.Serialize(new List<VibranceApplier.Changed> { new("m2", 55, 80, 75) }));
+        var vibrance = new VibranceRig(marker);
+        vibrance.Display.Level["D2"] = 75;
+        vibrance.Want(null);
+        Check("crash between two steps: vibrance repaired", vibrance.Display.Level["D2"] == 55);
+        File.WriteAllText(marker, """[{"MonitorId":"m2","Normal":55,"Applied":80}]""");
+        vibrance = new VibranceRig(marker);
+        vibrance.Display.Level["D2"] = 80;
+        vibrance.Want(null);
+        Check("a vibrance marker from an older version still works", vibrance.Display.Level["D2"] == 55);
     }
 
     private static void NoTestModeSetting()

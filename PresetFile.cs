@@ -54,9 +54,8 @@ internal static class PresetFile
     }
 
     private static bool IsAllowed(Preset p) =>
-        p.Gamma is >= 0.5 and <= 2.5 && p.Brightness is >= -0.2 and <= 0.2 && p.Contrast is >= 0.5 and <= 1.5 &&
         (p.Vibrance == null || p.Vibrance is >= 0 and <= 100) &&
-        GammaRampBuilder.IsWithinWindowsLimit(GammaRampBuilder.Build(p.Gamma, p.Brightness, p.Contrast));
+        GammaRampBuilder.IsAllowed(p.Gamma, p.Brightness, p.Contrast);
 
     private static string GetFreeName(string name, List<Preset> taken)
     {

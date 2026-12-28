@@ -120,6 +120,10 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern bool IsWindow(nint hWnd);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsIconic(nint hWnd); // minimized
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct MONITORINFOEX
     {

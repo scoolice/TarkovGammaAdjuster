@@ -100,6 +100,60 @@ internal static class GammaRampBuilder
         return false;
     }
 
+    // What the preset editor's sliders cover. Presets outside this are pulled in.
+    public const double MinGamma = 0.5, MaxGamma = 2.5, MinContrast = 0.5, MaxContrast = 1.5;
+
+    /// <summary>True if the values are in the editor's range and Windows accepts them together.</summary>
+    public static bool IsAllowed(double gamma, double brightness, double contrast) =>
+        gamma is >= MinGamma and <= MaxGamma && contrast is >= MinContrast and <= MaxContrast &&
+        brightness is >= -MaxBrightness and <= MaxBrightness &&
+        IsWithinWindowsLimit(Build(gamma, brightness, contrast));
+
+    /// <summary>
+    /// The value closest to wanted that is still allowed, walking there from one
+    /// that is, in steps of 0.01 as the sliders do.
+    /// </summary>
+    public static double LimitValue(double from, double wanted, Func<double, bool> isAllowed)
+    {
+        if (isAllowed(wanted)) return wanted;
+        double step = wanted > from ? 0.01 : -0.01;
+        double best = from;
+        for (int i = 1; i <= 1000; i++)
+        {
+            double next = Math.Round(from + i * step, 2);
+            if ((step > 0 ? next > wanted : next < wanted) || !isAllowed(next)) break;
+            best = next;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// The preset itself if its values are allowed. Otherwise a copy moved toward
+    /// normal just far enough, keeping the proportions between the values.
+    /// </summary>
+    public static Preset LimitPreset(Preset preset)
+    {
+        var limited = preset with
+        {
+            Gamma = Math.Clamp(preset.Gamma, MinGamma, MaxGamma),
+            Brightness = LimitBrightness(preset.Brightness),
+            Contrast = Math.Clamp(preset.Contrast, MinContrast, MaxContrast),
+            Vibrance = preset.Vibrance is { } level ? Math.Clamp(level, 0, 100) : null
+        };
+        var start = limited;
+        for (int percent = 99; percent >= 0 && !IsAllowed(limited.Gamma, limited.Brightness, limited.Contrast); percent--)
+        {
+            double part = percent / 100.0;
+            limited = start with
+            {
+                Gamma = Math.Round(1 + (start.Gamma - 1) * part, 2),
+                Brightness = Math.Round(start.Brightness * part, 2),
+                Contrast = Math.Round(1 + (start.Contrast - 1) * part, 2)
+            };
+        }
+        return limited;
+    }
+
     /// <summary>
     /// Compares ramps. The default tolerance (under 1% of full scale) allows for
     /// drivers that round the values they hand back.

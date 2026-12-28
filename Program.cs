@@ -52,6 +52,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly PresetPopup _presetPopup = new();
     private readonly StartupSetting _startup = new(Environment.ProcessPath!);
     private PresetEditor? _presetEditor; // null when the window isn't open
+    private volatile Preset? _preview; // what the editor shows on screen right now, null = nothing
+    private volatile nint _editorWindow; // where the preview goes when Tarkov isn't open
     private int _forceNextCheck; // 1 = the next watchdog check writes even if the ramp looks right
 
     public TrayApplicationContext()
@@ -74,17 +76,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
             new RampMarkerStore(Path.Combine(AppContext.BaseDirectory, "active-ramp.json")),
             BuildTarkovRamp(),
             shouldUseTarkovRamp: ShouldShowTarkovColors,
-            // The watcher is created further down; the worker only asks once it exists.
-            tarkovWindow: () => _watcher?.TargetWindow ?? 0,
-            timeout: () => ApplyTimeout);
+            tarkovWindow: FindWindowToColor,
+            timeout: () => ApplyTimeout) { IsPreview = () => _preview != null };
         _applier.ApplyFailed += OnApplyFailed;
         _applier.StartupCheckPassed += OnStartupCheckPassed;
 
         _vibrance = new VibranceApplier(
             new VibranceChooser(new NvidiaVibrance(), new WindowsColorFilter(), () => _config.VibranceMethod),
             Path.Combine(AppContext.BaseDirectory, "active-vibrance.json"),
-            wantedLevel: () => ShouldShowTarkovColors() ? LimitVibrance(_config.Vibrance) : null,
-            tarkovWindow: () => _watcher?.TargetWindow ?? 0,
+            wantedLevel: () => ShouldShowTarkovColors() ? LimitVibrance(_preview is { } p ? p.Vibrance : _config.Vibrance) : null,
+            tarkovWindow: FindWindowToColor,
             // The first call also starts NVIDIA's library, so allow a bit more.
             timeout: () => TimeSpan.FromMilliseconds(Math.Max(_config.ApplyTimeoutMilliseconds, 3000)));
         // Any error closes the app, vibrance included.
@@ -141,6 +142,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             onOffItem.Enabled = !_switch.HasFailed; // only a restart clears a failure
         };
         _trayIcon.ContextMenuStrip = menu;
+        _trayIcon.MouseDoubleClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) OpenPresetEditor();
+        };
 
         _watcher = new ForegroundWatcher(_config.ProcessName);
         _watcher.FocusChanged += OnFocusChanged;
@@ -194,7 +199,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
         TimeSpan.FromMilliseconds(Math.Max(_config.ApplyTimeoutMilliseconds, 250));
 
     private bool ShouldShowTarkovColors() =>
-        _checkPassed && !_configBroken && _tarkovCurrentlyFocused && _switch.AllowsChanges && !_exiting;
+        CanShowColors && (_tarkovCurrentlyFocused || _preview != null);
+
+    private bool CanShowColors => _checkPassed && !_configBroken && _switch.AllowsChanges && !_exiting;
+
+    /// <summary>
+    /// The window whose monitor gets the colors: Tarkov's. The editor's preview
+    /// uses its own window if Tarkov isn't open or is minimized. Any thread.
+    /// </summary>
+    private nint FindWindowToColor()
+    {
+        // The watcher is created after the workers, which may ask before it exists.
+        nint tarkov = _watcher?.TargetWindow ?? 0;
+        if (_preview == null) return tarkov;
+        return tarkov != 0 && NativeMethods.IsWindow(tarkov) && !NativeMethods.IsIconic(tarkov) ? tarkov : _editorWindow;
+    }
 
     private static int? LimitVibrance(int? level) => level == null ? null : Math.Clamp(level.Value, 0, 100);
 
@@ -318,6 +337,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         Logger.Log($"OnFocusChanged fired: tarkovFocused={tarkovFocused}");
         _tarkovCurrentlyFocused = tarkovFocused;
+        if (tarkovFocused) ShowPreview(null); // the game shows what's saved, whichever window event comes first
 
         if (!_switch.AllowsChanges)
         {
@@ -352,7 +372,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         // handle it once things have settled.
         if (Volatile.Read(ref _forceNextCheck) == 1) return;
 
-        nint monitor = NativeMethods.MonitorFromWindow(_watcher.TargetWindow, NativeMethods.MONITOR_DEFAULTTONULL);
+        nint monitor = NativeMethods.MonitorFromWindow(FindWindowToColor(), NativeMethods.MONITOR_DEFAULTTONULL);
         if (!_moveDetector.HasMoved(monitor)) return;
         _applier.Request("Tarkov moved to another monitor", force: false);
         _vibrance.Request();
@@ -557,7 +577,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void SwitchToPreset(Preset preset)
     {
         _config.UsePreset(preset);
-        _applier.SetTarkovRamp(BuildTarkovRamp());
+        UpdateRamp();
         // Only forced in-game: anywhere else the normal ramp is already showing.
         _applier.Request($"preset '{preset.Name}'", force: _tarkovCurrentlyFocused);
         _vibrance.Request();
@@ -590,10 +610,54 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _presetEditor = new PresetEditor(_config.GetUsablePresets(), _config.FindActivePreset, SavePresets);
+        _presetEditor = new PresetEditor(_config.GetUsablePresets(), _config.FindActivePreset, SavePresets, ShowPreview);
+        _editorWindow = _presetEditor.Handle;
         _presetEditor.FormClosed += (_, _) => _presetEditor = null;
         _presetEditor.Show();
         _presetEditor.Activate();
+    }
+
+    /// <summary>Gives the worker the ramp to use: the preview while there is one, otherwise the current values.</summary>
+    private void UpdateRamp()
+    {
+        var ramp = BuildTarkovRamp(); // always, since it also checks the current values
+        if (_preview is { } p) GammaRampBuilder.TryBuildAllowed(p.Gamma, p.Brightness, p.Contrast, out ramp);
+        _applier.SetTarkovRamp(ramp);
+    }
+
+    /// <summary>
+    /// Called by the preset editor while its window is in front, at most about ten
+    /// times a second. Null stops the preview. Uses the same worker, checks and
+    /// off switch as the game does.
+    /// </summary>
+    private PresetEditor.PreviewResult ShowPreview(Preset? preset)
+    {
+        if (preset == null)
+        {
+            if (_preview == null) return new(false, null);
+            _preview = null;
+            UpdateRamp();
+            Logger.Log("Preview ended.");
+            _applier.Request("preview ended", force: true);
+            _vibrance.Request();
+            return new(false, null);
+        }
+
+        // The ramp first: the worker may look at any moment.
+        GammaRampBuilder.TryBuildAllowed(preset.Gamma, preset.Brightness, preset.Contrast, out var ramp);
+        _applier.SetTarkovRamp(ramp);
+        _preview = preset;
+        if (!CanShowColors)
+        {
+            return new(false, _switch.IsOff ? "The app is off, so changes don't show on screen (Ctrl+Alt+End turns it on)."
+                : _configBroken ? "config.json has an error, so changes don't show on screen."
+                : "Changes don't show on screen yet.");
+        }
+        _applier.Request(GammaApplier.PreviewReason, force: true);
+        _vibrance.Request();
+
+        nint shownOn = NativeMethods.MonitorFromWindow(FindWindowToColor(), NativeMethods.MONITOR_DEFAULTTONULL);
+        return new(shownOn == NativeMethods.MonitorFromWindow(_editorWindow, NativeMethods.MONITOR_DEFAULTTONULL), null);
     }
 
     /// <summary>Called by the preset editor. Returns an error, or null if it worked.</summary>
@@ -650,7 +714,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _watcher.TargetProcessName = fresh.ProcessName;
         }
 
-        _applier.SetTarkovRamp(BuildTarkovRamp());
+        UpdateRamp();
         _configBroken = false;
         _applier.Request("config reloaded", force: false);
         _vibrance.Request();

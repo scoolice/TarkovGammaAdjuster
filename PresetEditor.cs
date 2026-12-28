@@ -4,13 +4,23 @@ namespace TarkovGammaAdjuster;
 
 /// <summary>
 /// Window for making, changing and deleting presets. It never touches the
-/// display: the preview is drawn inside the window, and saving goes through the
-/// callback, which switches ramps the same way as picking a preset does.
+/// display itself: showing changes on screen and saving go through callbacks.
+/// While this window is in front, the values being edited show on screen, from
+/// the first change until another window is chosen or this one closes.
 /// </summary>
 internal sealed class PresetEditor : Form
 {
     /// <summary>Saves the list and, if a preset is given, uses it. Returns an error, or null if it worked.</summary>
     public delegate string? SaveHandler(List<Preset> presets, Preset? use);
+
+    /// <summary>Where the values show. Note says why they don't, or null if they do.</summary>
+    public sealed record PreviewResult(bool OnThisMonitor, string? Note);
+
+    /// <summary>Shows a preset on screen, or stops doing so (null).</summary>
+    public delegate PreviewResult PreviewHandler(Preset? preset);
+
+    // Dragging a slider changes the value far more often than the display should be written to.
+    private const int PreviewIntervalMilliseconds = 100;
 
     private sealed class Row(Preset? saved, Preset edited)
     {
@@ -21,6 +31,8 @@ internal sealed class PresetEditor : Form
 
     private readonly Func<Preset?> _getActive;
     private readonly SaveHandler _save;
+    private readonly PreviewHandler _showOnScreen;
+    private readonly System.Windows.Forms.Timer _previewTimer = new() { Interval = PreviewIntervalMilliseconds };
 
     private readonly ListBox _list = new() { Dock = DockStyle.Fill, IntegralHeight = false };
     private readonly Button _delete = new() { Text = "Delete", AutoSize = true };
@@ -36,11 +48,18 @@ internal sealed class PresetEditor : Form
 
     private bool _loading; // true while filling the fields, so that isn't taken for an edit
     private bool _unsaved;
+    private bool _previewing; // something was changed or picked, so show it whenever this window is in front
+    private bool _inFront;
+    private bool _previewWaiting; // changed again since the last time it was sent
+    private string? _previewNote;
+    private bool _wasLimited; // the last change went past what Windows accepts
 
-    public PresetEditor(IEnumerable<Preset> presets, Func<Preset?> getActive, SaveHandler save)
+    public PresetEditor(IEnumerable<Preset> presets, Func<Preset?> getActive, SaveHandler save, PreviewHandler showOnScreen)
     {
         _getActive = getActive;
         _save = save;
+        _showOnScreen = showOnScreen;
+        _previewTimer.Tick += (_, _) => PreviewTimerTick();
 
         Text = "Tarkov Gamma - Edit presets";
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -53,9 +72,25 @@ internal sealed class PresetEditor : Form
         BuildLayout();
 
         var active = getActive();
-        foreach (var preset in presets) _list.Items.Add(new Row(preset, preset));
+        var lowered = new List<string>();
+        foreach (var preset in presets)
+        {
+            // Only possible if config.json was edited by hand.
+            var allowed = GammaRampBuilder.LimitPreset(preset);
+            if (!allowed.HasSameValues(preset)) lowered.Add($"'{preset.Name}'");
+            _list.Items.Add(new Row(preset, allowed));
+        }
+        _unsaved = lowered.Count > 0;
 
-        _list.SelectedIndexChanged += (_, _) => ShowSelected();
+        _gamma.Limit = v => Limit(v, (p, x) => p with { Gamma = x }, p => p.Gamma);
+        _brightness.Limit = v => Limit(v, (p, x) => p with { Brightness = x }, p => p.Brightness);
+        _contrast.Limit = v => Limit(v, (p, x) => p with { Contrast = x }, p => p.Contrast);
+
+        _list.SelectedIndexChanged += (_, _) =>
+        {
+            ShowSelected();
+            if (!_loading) StartPreview();
+        };
         _name.TextChanged += (_, _) => FieldsChanged();
         _gamma.ValueChanged += FieldsChanged;
         _brightness.ValueChanged += FieldsChanged;
@@ -70,8 +105,11 @@ internal sealed class PresetEditor : Form
         if (_list.Items.Count > 0)
             _list.SelectedIndex = Math.Max(0, Rows.ToList().FindIndex(r => r.Saved == active));
         ShowSelected();
+        _previewing = false; // opening the window shouldn't change the screen by itself
 
-        ShowMessage("Save and use, then click into Tarkov to see it. This window can stay open.");
+        ShowMessage(lowered.Count > 0
+            ? $"Too strong for Windows, so lowered: {string.Join(", ", lowered)}. Save to keep that."
+            : "Changes show on screen while this window is in front. Tarkov uses them once you save.");
     }
 
     private IEnumerable<Row> Rows => _list.Items.Cast<Row>();
@@ -95,6 +133,7 @@ internal sealed class PresetEditor : Form
         AddField(_changeVibrance, _vibrance);
         new ToolTip().SetToolTip(_changeVibrance, "Color strength, same scale as NVIDIA Control Panel (50 is normal). " +
             "Without NVIDIA it changes all monitors, not just Tarkov's. The bars below don't show it.");
+        new ToolTip().SetToolTip(_preview, "While your changes show on this monitor, these are plain bars seen through them.");
         _fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _fields.Controls.Add(_preview, 0, _fields.RowCount++);
         _fields.SetColumnSpan(_preview, 2);
@@ -158,6 +197,7 @@ internal sealed class PresetEditor : Form
     {
         if (_loading || Selected is not { } row) return;
 
+        var before = row.Edited;
         row.Edited = new Preset
         {
             Name = _name.Text.Trim(),
@@ -166,15 +206,103 @@ internal sealed class PresetEditor : Form
             Contrast = _contrast.Value,
             Vibrance = _changeVibrance.Checked ? (int)_vibrance.Value : null
         };
-        _unsaved = true;
+        _unsaved |= row.Edited != before; // a slider pushed back by its limit changes nothing
         _preview.Show(row.Edited);
-        ShowMessage(FindProblem(row) ?? "Not saved yet.");
+        if (!row.Edited.HasSameValues(before)) StartPreview();
+        ShowMessage(FindProblem(row)
+                    ?? (_wasLimited ? "That's as far as Windows allows with the other values." : _unsaved ? "Not saved yet." : "") +
+                       (_previewNote == null ? "" : $" {_previewNote}"));
+        _wasLimited = false;
 
         // Setting an item to itself makes the list redraw its name. That can
         // re-raise the selection event, which must not reload the text box.
         _loading = true;
         _list.Items[_list.SelectedIndex] = row;
         _loading = false;
+    }
+
+    /// <summary>Stops a slider where Windows would start refusing the values.</summary>
+    private double Limit(double wanted, Func<Preset, double, Preset> change, Func<Preset, double> get)
+    {
+        if (_loading || Selected is not { } row) return wanted;
+        double limited = GammaRampBuilder.LimitValue(get(row.Edited), wanted, value =>
+        {
+            var p = change(row.Edited, value);
+            return GammaRampBuilder.IsAllowed(p.Gamma, p.Brightness, p.Contrast);
+        });
+        _wasLimited |= limited != wanted; // cleared once FieldsChanged has said so
+        return limited;
+    }
+
+    // ---- Showing the values on screen ----
+
+    private void StartPreview()
+    {
+        _previewing = true;
+        SendPreview();
+    }
+
+    /// <summary>Sends the values now, or when the timer ticks if they were sent a moment ago.</summary>
+    private void SendPreview()
+    {
+        if (!_previewing || !_inFront) return;
+        if (_previewTimer.Enabled)
+        {
+            _previewWaiting = true;
+            return;
+        }
+        _previewWaiting = false;
+        _previewTimer.Start();
+        var result = _showOnScreen(Selected?.Edited);
+        _previewNote = result.Note;
+        _preview.ShownOnScreen = result.OnThisMonitor && result.Note == null && Selected != null;
+    }
+
+    private void PreviewTimerTick()
+    {
+        _previewTimer.Stop();
+        if (_previewWaiting) SendPreview();
+    }
+
+    private void PausePreview()
+    {
+        _inFront = false;
+        _previewWaiting = false;
+        _previewTimer.Stop();
+        _preview.ShownOnScreen = false;
+        if (_previewing) _showOnScreen(null);
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        _inFront = true;
+        SendPreview();
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        PausePreview();
+        base.OnDeactivate(e);
+    }
+
+    /// <summary>After moving the window: it may be on another monitor now.</summary>
+    protected override void OnResizeEnd(EventArgs e)
+    {
+        base.OnResizeEnd(e);
+        SendPreview();
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        PausePreview();
+        base.OnFormClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _previewTimer.Dispose();
+        base.Dispose(disposing);
     }
 
     private void AddPreset()
@@ -295,7 +423,8 @@ internal sealed class PresetEditor : Form
             if (other.Edited.HasSameValues(preset)) return $"'{preset.Name}' has the same values as '{other.Edited.Name}'. Change one of them.";
         }
 
-        return GammaRampBuilder.IsWithinWindowsLimit(GammaRampBuilder.Build(preset.Gamma, preset.Brightness, preset.Contrast))
+        // The sliders already stop before this; checked again because it matters.
+        return GammaRampBuilder.IsAllowed(preset.Gamma, preset.Brightness, preset.Contrast)
             ? null
             : $"'{preset.Name}' is too strong and Windows may refuse it. Move the sliders closer to the middle.";
     }
@@ -323,6 +452,9 @@ internal sealed class PresetEditor : Form
 
         public event Action? ValueChanged;
 
+        /// <summary>Turns a wanted value into an allowed one.</summary>
+        public Func<double, double> Limit { get; set; } = value => value;
+
         public ValueSlider(decimal min, decimal max, int decimals = 2)
         {
             decimal scale = decimals == 0 ? 1 : 100; // the bar only does whole numbers
@@ -345,9 +477,19 @@ internal sealed class PresetEditor : Form
             Controls.Add(_bar, 0, 0);
             Controls.Add(_number, 1, 0);
 
-            _bar.Scroll += (_, _) => _number.Value = _bar.Value / scale;
+            _bar.Scroll += (_, _) =>
+            {
+                _number.Value = _bar.Value / scale;
+                _bar.Value = (int)Math.Round(_number.Value * scale); // back to the limit if it was dragged past it
+            };
             _number.ValueChanged += (_, _) =>
             {
+                var allowed = (decimal)Limit((double)_number.Value);
+                if (allowed != _number.Value)
+                {
+                    _number.Value = allowed; // comes back here with a value that's allowed
+                    return;
+                }
                 _bar.Value = (int)Math.Round(_number.Value * scale);
                 ValueChanged?.Invoke();
             };
@@ -360,7 +502,11 @@ internal sealed class PresetEditor : Form
         }
     }
 
-    /// <summary>Gray steps, normal above and with the preset below, for the dark end and the full range.</summary>
+    /// <summary>
+    /// Gray steps, normal above and with the preset below, for the dark end and the
+    /// full range. While the preset shows on this monitor for real, plain steps:
+    /// the screen already changes them, and drawing it in too would double it.
+    /// </summary>
     private sealed class PreviewPanel : Panel
     {
         private const int Steps = 16;
@@ -370,6 +516,18 @@ internal sealed class PresetEditor : Form
         {
             DoubleBuffered = true;
             ResizeRedraw = true;
+        }
+
+        private bool _shownOnScreen;
+        public bool ShownOnScreen
+        {
+            get => _shownOnScreen;
+            set
+            {
+                if (_shownOnScreen == value) return;
+                _shownOnScreen = value;
+                Invalidate();
+            }
         }
 
         public void Show(Preset preset)
@@ -383,7 +541,7 @@ internal sealed class PresetEditor : Form
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.None;
             int half = Height / 2;
-            DrawPair(e.Graphics, "Dark areas (top: normal, bottom: this preset)", 0, half, brightest: 60);
+            DrawPair(e.Graphics, _shownOnScreen ? "Dark areas, as Tarkov would show them" : "Dark areas (top: normal, bottom: this preset)", 0, half, brightest: 60);
             DrawPair(e.Graphics, "Full range", half, half, brightest: 255);
         }
 
@@ -399,7 +557,7 @@ internal sealed class PresetEditor : Form
                 int left = Width * i / Steps;
                 int width = Width * (i + 1) / Steps - left;
                 Fill(g, level, new Rectangle(left, top + titleHeight, width, barHeight));
-                Fill(g, _ramp.Red[level] >> 8, new Rectangle(left, top + titleHeight + barHeight, width, barHeight));
+                Fill(g, _shownOnScreen ? level : _ramp.Red[level] >> 8, new Rectangle(left, top + titleHeight + barHeight, width, barHeight));
             }
         }
 

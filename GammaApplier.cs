@@ -52,6 +52,16 @@ internal sealed class GammaApplier
     /// </summary>
     public TimeSpan StartupRetryWindow { get; init; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>Reason for writes while a slider is dragged. Only the first in a row is logged.</summary>
+    public const string PreviewReason = "live preview";
+    private bool _loggedPreview;
+
+    /// <summary>
+    /// True while the preset editor is showing its values on screen. A monitor
+    /// that can't be read then just isn't changed; with Tarkov on it, it's an error.
+    /// </summary>
+    public Func<bool> IsPreview { get; init; } = () => false;
+
     /// <summary>A call failed or timed out. Raised on a background thread.</summary>
     public event Action<string>? ApplyFailed;
 
@@ -185,7 +195,10 @@ internal sealed class GammaApplier
             force = false; // the check just wrote the normal ramps; don't write them again
         }
 
+        // Asked on both sides, so a preview starting or ending right now counts as one.
+        bool isPreview = IsPreview();
         bool useTarkov = _shouldUseTarkovRamp();
+        isPreview |= IsPreview();
 
         // Looked up every time, because Windows can rename displays after a
         // driver reset (seen in the logs: DISPLAY1 became DISPLAY6), and Tarkov's
@@ -232,6 +245,12 @@ internal sealed class GammaApplier
         // normal ramp that the restore would then write over the user's calibration.
         if (useTarkov && current == null && !_checkedMonitors.Contains(display.MonitorId))
         {
+            if (isPreview)
+            {
+                if (_loggedUnreadable.Add(display.MonitorId))
+                    Logger.Log($"Can't read {display.DeviceName}'s ramp, so presets aren't previewed on it.");
+                return Outcome.UpToDate;
+            }
             _failure = $"self-test: could not read {display.DeviceName}'s current ramp (Tarkov's monitor)";
             Logger.Log($"Self-test FAILED: {_failure}. Not changing gamma.");
             return Outcome.Failed;
@@ -263,7 +282,7 @@ internal sealed class GammaApplier
             if (_marker == null || _marker.MonitorId != display.MonitorId ||
                 !GammaRampBuilder.Matches(_marker.Applied, target, tolerance: 0))
             {
-                _marker = new RampMarker(display.MonitorId, neutral, target);
+                _marker = new RampMarker(display.MonitorId, neutral, target, Before: current);
                 _markerStore.Save(_marker);
             }
             _tinted = new TintedDisplay(display, neutral);
@@ -275,7 +294,9 @@ internal sealed class GammaApplier
         bool ok = Guarded("ramp write", () => _display.Write(display.DeviceName, target));
         if (!ok) return Outcome.Failed;
 
-        Logger.Log($"Wrote {(useTarkov ? "Tarkov" : "neutral")} ramp to {display.DeviceName} ({reason}).");
+        if (reason != PreviewReason || !_loggedPreview)
+            Logger.Log($"Wrote {(useTarkov ? "Tarkov" : "neutral")} ramp to {display.DeviceName} ({reason}).");
+        _loggedPreview = reason == PreviewReason;
         if (!useTarkov) MarkNeutralShown();
         return Outcome.Written;
     }
@@ -453,7 +474,7 @@ internal sealed class GammaApplier
             Logger.Log("Could not read the current ramp. Using a plain identity ramp as neutral.");
             neutral = GammaRampBuilder.Build(1.0, 0.0, 1.0);
         }
-        else if (_marker != null && _marker.MonitorId == monitorId && GammaRampBuilder.Matches(current.Value, _marker.Applied))
+        else if (_marker != null && _marker.MonitorId == monitorId && _marker.IsLeftover(current.Value))
         {
             // What's on screen is our own Tarkov ramp, left over from a crash.
             // Capturing it would make it "normal", so use the saved one.

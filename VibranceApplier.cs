@@ -15,8 +15,12 @@ namespace TarkovGammaAdjuster;
 /// </summary>
 internal sealed class VibranceApplier
 {
-    /// <summary>A monitor that may be showing Tarkov's vibrance, and its level before that.</summary>
-    internal sealed record Changed(string MonitorId, int Normal, int Applied);
+    /// <summary>
+    /// A monitor that may be showing Tarkov's vibrance, and the user's own level.
+    /// Before is what was showing just before the write, which is what a crash
+    /// between saving this and writing would leave on screen.
+    /// </summary>
+    internal sealed record Changed(string MonitorId, int Normal, int Applied, int? Before = null);
 
     private readonly IVibranceDisplay _display;
     private readonly string _markerPath;
@@ -164,7 +168,7 @@ internal sealed class VibranceApplier
         }
 
         // Saved BEFORE the change, so a crash at any later point is recoverable.
-        _changed[target.MonitorId] = new Changed(target.MonitorId, normal, wanted.Value);
+        _changed[target.MonitorId] = new Changed(target.MonitorId, normal, wanted.Value, current);
         SaveMarker();
 
         // Focus may have been lost, or the kill switch pressed, since the check
@@ -238,7 +242,7 @@ internal sealed class VibranceApplier
                 // the user or a restart already dealt with it.
                 string? device = Guarded("display lookup", () => _display.FindDeviceByMonitor(item.MonitorId));
                 int? current = device == null ? null : Guarded("vibrance read", () => _display.Read(device));
-                if (current == null || current == item.Applied) _changed[item.MonitorId] = item;
+                if (current == null || current == item.Applied || current == item.Before) _changed[item.MonitorId] = item;
             }
             SaveMarker();
         }

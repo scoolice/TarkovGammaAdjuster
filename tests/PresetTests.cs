@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using static TarkovGammaAdjuster.Tests.Test;
 
@@ -14,6 +15,8 @@ internal static class PresetTests
         ImportAndExport();
         Editing();
         ImportInTheEditor();
+        Limits();
+        LivePreview();
     }
 
     private static void ConfigFile()
@@ -69,11 +72,18 @@ internal static class PresetTests
         public readonly Config Config = new() { Gamma = 1.6, Brightness = 0.02, Contrast = 1.05 };
         public Preset? LastUsed;
         public string? SaveError;
+        public readonly List<Preset?> Shown = new(); // everything sent to the screen, null = stopped
+        public string? PreviewNote;
         private readonly PresetEditor _editor;
 
-        public EditorRig()
+        public EditorRig(params Preset[] extra)
         {
-            _editor = new PresetEditor(Config.GetUsablePresets(), Config.FindActivePreset, OnSave)
+            Config.Presets.AddRange(extra);
+            _editor = new PresetEditor(Config.GetUsablePresets(), Config.FindActivePreset, OnSave, preset =>
+            {
+                Shown.Add(preset);
+                return new(true, PreviewNote);
+            })
             {
                 StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000), ShowInTaskbar = false
             };
@@ -100,6 +110,40 @@ internal static class PresetTests
         {
             var control = Field<Control>(_editor, slider);
             control.GetType().GetProperty("Value")!.SetValue(control, value);
+        }
+
+        public double Get(string slider)
+        {
+            var control = Field<Control>(_editor, slider);
+            return (double)control.GetType().GetProperty("Value")!.GetValue(control)!;
+        }
+
+        /// <summary>Moves the bar itself, the way dragging does.</summary>
+        public int Drag(string slider, int position)
+        {
+            var bar = Field<TrackBar>(Field<Control>(_editor, slider), "_bar");
+            bar.Value = position;
+            Call(bar, "OnScroll", EventArgs.Empty);
+            return bar.Value;
+        }
+
+        public void ToFront() => Call(_editor, "OnActivated", EventArgs.Empty);
+        public void ToBack() => Call(_editor, "OnDeactivate", EventArgs.Empty);
+        public void Close()
+        {
+            _editor.GetType().GetField("_unsaved", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(_editor, false); // no question
+            _editor.Close();
+        }
+
+        /// <summary>Lets the window's timers run.</summary>
+        public static void Wait(int milliseconds)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < milliseconds)
+            {
+                Application.DoEvents();
+                Thread.Sleep(5);
+            }
         }
 
         public bool Save() => (bool)Call(_editor, "Save", false)!;
@@ -145,12 +189,7 @@ internal static class PresetTests
         editor.Name.Text = "";
         Check("a blank name is refused", !editor.Save());
         editor.Name.Text = "NVIDIA-like";
-        editor.Set("_gamma", 2.5);
-        editor.Set("_brightness", 0.2);
         editor.Set("_contrast", 1);
-        Check("too strong is refused", !editor.SaveAndUse() && editor.Message.Contains("too strong"));
-        editor.Set("_gamma", 1.2);
-        editor.Set("_brightness", 0.07);
         editor.SaveError = "disk full";
         Check("a failed save is reported", !editor.Save() && editor.Message.Contains("disk full") && editor.Unsaved);
         editor.SaveError = null;
@@ -162,6 +201,79 @@ internal static class PresetTests
         editor.Delete();
         editor.Delete();
         Check("no presets at all is fine", editor.Save() && editor.Config.FindNextPreset() == null);
+    }
+
+    private static void Limits()
+    {
+        double[] gammas = [0.1, 0.5, 1, 1.7, 2.5, 16], brightnesses = [-3, -0.2, 0, 0.2, 5], contrasts = [0, 0.5, 1, 1.5, 40];
+        var all = from g in gammas from b in brightnesses from c in contrasts select NewPreset("x", g, b, c, 500);
+        Check("limit: any preset ends up allowed", all.Select(GammaRampBuilder.LimitPreset).All(p =>
+            GammaRampBuilder.IsAllowed(p.Gamma, p.Brightness, p.Contrast) && p.Vibrance == 100));
+        var fine = NewPreset("fine", 1.6, 0.02, 1.05, 80);
+        Check("limit: an allowed preset isn't changed", GammaRampBuilder.LimitPreset(fine) == fine);
+
+        using var editor = new EditorRig();
+        editor.Set("_brightness", 0.2);
+        editor.Set("_gamma", 2.5);
+        double most = editor.Get("_gamma");
+        Check("limit: slider stops at the strongest allowed value", most is > 1.6 and < 2.5 &&
+            GammaRampBuilder.IsAllowed(most, 0.2, 1.05) && !GammaRampBuilder.IsAllowed(Math.Round(most + 0.01, 2), 0.2, 1.05));
+        Check("limit: says so", editor.Message.Contains("as far as Windows allows"));
+        Check("limit: dragging further leaves the bar at the limit",
+            editor.Drag("_gamma", 250) == (int)Math.Round(most * 100) && editor.Get("_gamma") == most &&
+            editor.Message.Contains("as far as Windows allows"));
+        Check("limit: it can be saved", editor.SaveAndUse() && editor.Config.Gamma == most);
+        editor.Drag("_gamma", 250);
+        Check("limit: pushing against it isn't an unsaved change", !editor.Unsaved);
+
+        using var strong = new EditorRig(NewPreset("Typing mistake", 16, 0.02, 1.05));
+        Check("limit: too strong in config.json is lowered, not saved by itself", strong.Unsaved &&
+            strong.Message.Contains("'Typing mistake'") && strong.Config.Presets[2].Gamma == 16);
+        Check("limit: and can then be saved", strong.Save() && strong.Config.Presets[2].Gamma is > 1 and <= 2.5);
+    }
+
+    private static void LivePreview()
+    {
+        using var editor = new EditorRig();
+        editor.ToFront();
+        EditorRig.Wait(150);
+        Check("preview: opening the window changes nothing", editor.Shown.Count == 0);
+
+        editor.Set("_gamma", 1.5);
+        Check("preview: a change shows at once", editor.Shown.Count == 1 && editor.Shown[0]!.Gamma == 1.5);
+        editor.Shown.Clear();
+        for (int i = 0; i < 40; i++)
+        {
+            editor.Set("_gamma", 1.2 + i * 0.01);
+            EditorRig.Wait(10);
+        }
+        EditorRig.Wait(250);
+        Check($"preview: dragging is limited to about ten a second ({editor.Shown.Count})", editor.Shown.Count is >= 3 and <= 10);
+        Check("preview: ends on the last value", editor.Shown[^1]!.Gamma == 1.59);
+
+        editor.Shown.Clear();
+        editor.Name.Text = "Other name";
+        EditorRig.Wait(150);
+        Check("preview: typing a name sends nothing", editor.Shown.Count == 0);
+        editor.List.SelectedIndex = 1;
+        Check("preview: picking another preset shows it", editor.Shown.Count == 1 && editor.Shown[0]!.Name == "NVIDIA-like");
+
+        editor.Set("_gamma", 1.3); // still waiting for its turn when the window loses focus
+        editor.ToBack();
+        EditorRig.Wait(250);
+        Check("preview: another window in front stops it", editor.Shown.Count == 2 && editor.Shown[^1] == null);
+        editor.Set("_gamma", 1.35);
+        EditorRig.Wait(150);
+        Check("preview: nothing is sent from behind", editor.Shown.Count == 2);
+        editor.ToFront();
+        Check("preview: back in front shows it again", editor.Shown.Count == 3 && editor.Shown[^1]!.Gamma == 1.35);
+
+        EditorRig.Wait(150);
+        editor.PreviewNote = "The app is off.";
+        editor.Set("_gamma", 1.4);
+        Check("preview: says why nothing shows", editor.Message.Contains("The app is off."));
+        editor.Close();
+        Check("preview: closing stops it", editor.Shown[^1] == null);
     }
 
     private static string NextNames(Config config, int count)

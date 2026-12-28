@@ -98,7 +98,7 @@ Brightness 0.01, Contrast 1.02) and work up from there.
    folder. Nothing else needs installing (64-bit Windows 10 or 11).
 2. Run `TarkovGammaAdjuster.exe`. Windows may warn about an unknown publisher,
    because the exe isn't signed.
-3. Right-click the tray icon to pick a preset, then switch to Tarkov. Read
+3. Right-click the tray icon to pick a preset (double-click it to edit them), then switch to Tarkov. Read
    the warning at the top first.
 
 To update, replace only the exe and keep your `config.json`. Test mode from
@@ -165,21 +165,25 @@ dotnet publish -c Release -r win-x64 --self-contained true
 `Ctrl+Alt+Page Down` to switch to the next one, including in-game. The choice is
 copied into `Gamma` / `Brightness` / `Contrast` / `Vibrance` and saved.
 
-To make your own, right-click the tray icon and choose **Edit presets...**:
+To make your own, double-click the tray icon, or right-click it and choose
+**Edit presets...**:
 
 1. Click **New**. It starts as a copy of the selected preset.
-2. Type a name and move the sliders. The gray bars show the effect; your screen
-   doesn't change while you drag. Tick **Vibrance** to include it in the preset;
-   the bars can't show its effect.
-3. Click **Save and use**, then click into Tarkov to see it. The window can stay
-   open, so you can tab back out and adjust.
+2. Type a name and move the sliders. Your changes show on screen as you make
+   them: on Tarkov's monitor if the game is open and not minimized, otherwise on
+   the monitor this window is on. The screen goes back to normal when you click
+   another window or close this one. Tick **Vibrance** to include it in the preset.
+   The sliders stop where Windows would refuse the values.
+3. Click **Save and use** to use it in Tarkov. The window can stay open, so you can
+   tab back out and adjust.
 
 **Export...** saves your presets to a file, to share or move to another PC.
 **Import...** adds presets from such a file, or from another `config.json`. It
 skips ones you already have and ones that are too strong, and nothing is kept
 until you save.
 
-The editor won't save a preset so strong that Windows may refuse it. You can also
+The editor doesn't allow a preset so strong that Windows may refuse it, and lowers
+any it finds in your list (nothing is kept until you save). You can also
 edit the list in `config.json` and choose Reload config. If a preset there is too
 strong, the app says so and keeps gamma normal while it's selected:
 

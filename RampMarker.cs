@@ -2,8 +2,17 @@ using System.Text.Json;
 
 namespace TarkovGammaAdjuster;
 
-/// <summary>What we put on which monitor, and what was there before.</summary>
-internal sealed record RampMarker(string MonitorId, NativeMethods.RAMP Neutral, NativeMethods.RAMP Applied);
+/// <summary>
+/// What we put on which monitor, and the user's normal ramp. Saved just before the
+/// write, so after a crash the screen may still show what was there before it
+/// (Before), such as the previous step while a slider is being dragged.
+/// </summary>
+internal sealed record RampMarker(string MonitorId, NativeMethods.RAMP Neutral, NativeMethods.RAMP Applied,
+    NativeMethods.RAMP? Before = null)
+{
+    public bool IsLeftover(NativeMethods.RAMP shown) =>
+        GammaRampBuilder.Matches(shown, Applied) || (Before is { } before && GammaRampBuilder.Matches(shown, before));
+}
 
 /// <summary>
 /// A small file that exists only while the Tarkov ramp may be on screen. If it is
@@ -16,6 +25,7 @@ internal sealed class RampMarkerStore
         public string MonitorId { get; set; } = "";
         public ushort[][] Neutral { get; set; } = [];
         public ushort[][] Applied { get; set; } = [];
+        public ushort[][] Before { get; set; } = []; // empty = not known, or a file from an older version
     }
 
     private readonly string _path;
@@ -34,7 +44,8 @@ internal sealed class RampMarkerStore
                 return null;
             }
             Logger.Log("Found a ramp marker: the previous run did not restore the display.");
-            return new RampMarker(file.MonitorId, ToRamp(file.Neutral), ToRamp(file.Applied));
+            return new RampMarker(file.MonitorId, ToRamp(file.Neutral), ToRamp(file.Applied),
+                IsValid(file.Before) ? ToRamp(file.Before) : null);
         }
         catch (Exception ex)
         {
@@ -51,7 +62,8 @@ internal sealed class RampMarkerStore
             {
                 MonitorId = marker.MonitorId,
                 Neutral = [marker.Neutral.Red, marker.Neutral.Green, marker.Neutral.Blue],
-                Applied = [marker.Applied.Red, marker.Applied.Green, marker.Applied.Blue]
+                Applied = [marker.Applied.Red, marker.Applied.Green, marker.Applied.Blue],
+                Before = marker.Before is { } before ? [before.Red, before.Green, before.Blue] : []
             });
             // Write then rename, so a crash can't leave a half-written file.
             File.WriteAllText(_path + ".tmp", json);
