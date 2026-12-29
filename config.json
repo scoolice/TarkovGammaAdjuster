@@ -1,5 +1,5 @@
 {
-  "ProcessName": "EscapeFromTarkov",
+  "ProcessNames": [ "EscapeFromTarkov", "EscapeFromTarkovArena" ],
   "Gamma": 1.35,
   "Brightness": 0.06,
   "Contrast": 1.15,

@@ -4,16 +4,16 @@ namespace TarkovGammaAdjuster;
 
 /// <summary>
 /// Watches for foreground-window changes via SetWinEventHook (event-driven,
-/// no polling) and raises FocusChanged whenever the target process
+/// no polling) and raises FocusChanged whenever a target process
 /// gains or loses foreground focus.
 /// </summary>
 public sealed class ForegroundWatcher : IDisposable
 {
     /// <summary>
-    /// Process to watch for, without ".exe". Can be changed while running (from
+    /// Processes to watch for, without ".exe". Can be changed while running (from
     /// the UI thread); takes effect on the next foreground change.
     /// </summary>
-    public string TargetProcessName { get; set; }
+    public IReadOnlyList<string> TargetProcessNames { get; set; }
 
     /// <summary>
     /// The target process's most recent foreground window, 0 if none seen yet.
@@ -31,9 +31,9 @@ public sealed class ForegroundWatcher : IDisposable
 
     public event Action<bool>? FocusChanged; // true = target just gained focus, false = target just lost it
 
-    public ForegroundWatcher(string targetProcessName)
+    public ForegroundWatcher(IReadOnlyList<string> targetProcessNames)
     {
-        TargetProcessName = targetProcessName;
+        TargetProcessNames = targetProcessNames;
         _callback = OnWinEvent; // store the delegate as a field, not a local, so it isn't GC'd
     }
 
@@ -94,9 +94,9 @@ public sealed class ForegroundWatcher : IDisposable
             Logger.Log($"GetProcessById({pid}) failed: {ex.Message}");
         }
 
-        bool nowFocused = string.Equals(processName, TargetProcessName, StringComparison.OrdinalIgnoreCase);
+        bool nowFocused = IsTarget(processName);
 
-        // Only Tarkov is named: the log may be attached to a public issue, and
+        // Only the games are named: the log may be attached to a public issue, and
         // which other programs someone uses is none of anyone's business.
         Logger.Log($"{source} -> {(nowFocused ? $"process='{processName}'" : "another program")} matchesTarget={nowFocused}");
 
@@ -109,6 +109,10 @@ public sealed class ForegroundWatcher : IDisposable
             FocusChanged?.Invoke(nowFocused);
         }
     }
+
+    /// <summary>Whole names only: Tarkov's launcher and BattlEye have names that start the same.</summary>
+    internal bool IsTarget(string? processName) =>
+        processName != null && TargetProcessNames.Contains(processName, StringComparer.OrdinalIgnoreCase);
 
     public void Dispose()
     {

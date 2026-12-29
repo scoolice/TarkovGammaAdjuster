@@ -1,6 +1,6 @@
 # Tarkov Gamma Adjuster
 
-A Windows tray app that watches for Escape From Tarkov gaining/losing
+A Windows tray app that watches for Escape From Tarkov or Tarkov Arena gaining/losing
 foreground focus and swaps the display's Gamma/Brightness/Contrast (via the
 same low-level API NVIDIA Control Panel uses) accordingly, restoring your
 normal settings the instant you tab out.
@@ -131,7 +131,7 @@ dotnet publish -c Release -r win-x64 --self-contained true
 
 ```json
 {
-  "ProcessName": "EscapeFromTarkov",
+  "ProcessNames": [ "EscapeFromTarkov", "EscapeFromTarkovArena" ],
   "Gamma": 1.35,
   "Brightness": 0.06,
   "Contrast": 1.15,
@@ -140,6 +140,8 @@ dotnet publish -c Release -r win-x64 --self-contained true
 }
 ```
 
+- `ProcessNames`: the games to watch for. Tarkov and Tarkov Arena are both
+  included, and use the same presets. The single `ProcessName` from 1.0 still works.
 - `WatchdogIntervalSeconds`: how often the app checks the display and corrects
   it if needed. Changing it requires a restart.
 - `ApplyTimeoutMilliseconds`: how long a single gamma-ramp write is allowed

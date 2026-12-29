@@ -25,6 +25,30 @@ internal static class PresetTests
         Check("config.json keeps presets", reloaded.Presets.SequenceEqual(new Config().Presets));
         var old = JsonSerializer.Deserialize<Config>("""{"Gamma":1.6,"Brightness":0.02,"Contrast":1.05}""")!;
         Check("older config.json still works", old.Vibrance == null && old.ShowPresetName && old.FindActivePreset()?.Name == "Bright shadows");
+        GameNames();
+    }
+
+    private static void GameNames()
+    {
+        string[] both = ["EscapeFromTarkov", "EscapeFromTarkovArena"];
+        Check("games: Tarkov and Arena by default", new Config().GetUsableProcessNames().SequenceEqual(both));
+
+        var old = JsonSerializer.Deserialize<Config>("""{"ProcessName":"EscapeFromTarkov"}""")!;
+        old.MoveOldProcessName();
+        Check("games: a 1.0 config.json gets Arena too", old.GetUsableProcessNames().SequenceEqual(both));
+        string saved = JsonSerializer.Serialize(old);
+        Check("games: and is saved with the list only", saved.Contains("\"ProcessNames\"") && !saved.Contains("\"ProcessName\""));
+
+        old = JsonSerializer.Deserialize<Config>("""{"ProcessName":"SomethingElse.exe"}""")!;
+        old.MoveOldProcessName();
+        Check("games: another name set in 1.0 is kept", old.GetUsableProcessNames().SequenceEqual([.. both, "SomethingElse"]));
+        var odd = JsonSerializer.Deserialize<Config>("""{"ProcessNames":[null," ","escapefromtarkovarena.exe "]}""")!;
+        Check("games: gaps and .exe are fine", odd.GetUsableProcessNames().SequenceEqual(["escapefromtarkovarena"]));
+        Check("games: an empty list means the default", new Config { ProcessNames = [] }.GetUsableProcessNames().SequenceEqual(both));
+
+        using var watcher = new ForegroundWatcher(both);
+        Check("games: only the games themselves match", watcher.IsTarget("EscapeFromTarkov") && watcher.IsTarget("escapefromtarkovarena") &&
+              !new[] { "EscapeFromTarkov_BE", "EscapeFromTarkovArena_BE", "BsgLauncher", "", null }.Any(watcher.IsTarget));
     }
 
     private static void ImportAndExport()

@@ -65,7 +65,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Logger.Log($"config.json could not be read, using safe defaults (file left as is): {configError}");
         }
-        Logger.Log($"Loaded config: ProcessName='{_config.ProcessName}', Gamma={_config.Gamma}, " +
+        Logger.Log($"Loaded config: watching for {string.Join(", ", _config.GetUsableProcessNames())}, Gamma={_config.Gamma}, " +
                    $"Brightness={_config.Brightness}, Contrast={_config.Contrast}, Vibrance={_config.Vibrance?.ToString() ?? "unchanged"} ({_config.VibranceMethod})");
         _configBroken = !configOk;
 
@@ -147,7 +147,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (e.Button == MouseButtons.Left) OpenPresetEditor();
         };
 
-        _watcher = new ForegroundWatcher(_config.ProcessName);
+        _watcher = new ForegroundWatcher(_config.GetUsableProcessNames());
         _watcher.FocusChanged += OnFocusChanged;
 
         // Nothing changes until every monitor passes this check: its normal ramp
@@ -707,18 +707,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _config.WatchdogIntervalSeconds = fresh.WatchdogIntervalSeconds;
         _config.ApplyTimeoutMilliseconds = fresh.ApplyTimeoutMilliseconds;
 
-        // A blank name would never match anything useful, so keep the old one.
-        if (!string.IsNullOrWhiteSpace(fresh.ProcessName))
-        {
-            _config.ProcessName = fresh.ProcessName;
-            _watcher.TargetProcessName = fresh.ProcessName;
-        }
+        _config.ProcessNames = fresh.ProcessNames;
+        _watcher.TargetProcessNames = _config.GetUsableProcessNames();
 
         UpdateRamp();
         _configBroken = false;
         _applier.Request("config reloaded", force: false);
         _vibrance.Request();
-        Logger.Log($"Config reloaded. ProcessName='{_config.ProcessName}'.");
+        Logger.Log($"Config reloaded. Watching for {string.Join(", ", _config.GetUsableProcessNames())}.");
         if (_valuesTooStrong) ShowTooStrongMessage();
         else _trayIcon.ShowBalloonTip(1500, "Tarkov Gamma Adjuster", "Config reloaded.", ToolTipIcon.Info);
         _trayIcon.Text = BuildTrayText();

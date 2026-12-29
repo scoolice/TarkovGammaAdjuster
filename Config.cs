@@ -21,9 +21,14 @@ public sealed record Preset
 
 public sealed class Config
 {
-    // Name of the process to watch for, WITHOUT the .exe extension.
-    // Tarkov's live process is "EscapeFromTarkov"; the arena mode client differs, adjust if needed.
-    public string ProcessName { get; set; } = "EscapeFromTarkov";
+    private static readonly string[] DefaultProcessNames = ["EscapeFromTarkov", "EscapeFromTarkovArena"];
+
+    // The games to watch for, by process name: Tarkov and Tarkov Arena.
+    public List<string> ProcessNames { get; set; } = [.. DefaultProcessNames];
+
+    // The single name used up to 1.0. Only read, and moved into ProcessNames.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ProcessName { get; set; }
 
     public double Gamma { get; set; } = 1.35;
     public double Brightness { get; set; } = 0.06;
@@ -55,6 +60,28 @@ public sealed class Config
         new() { Name = "Bright shadows", Gamma = 1.6, Brightness = 0.02, Contrast = 1.05 },
         new() { Name = "NVIDIA-like", Gamma = 1.2, Brightness = 0.07, Contrast = 1.2 },
     ];
+
+    /// <summary>The names to look for; tolerates gaps and ".exe" in a hand-edited file. Never empty.</summary>
+    public List<string> GetUsableProcessNames()
+    {
+        var names = (ProcessNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(CleanProcessName).ToList();
+        return names.Count > 0 ? names : [.. DefaultProcessNames];
+    }
+
+    private static string CleanProcessName(string name)
+    {
+        name = name.Trim();
+        return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+    }
+
+    /// <summary>Keeps a game name someone set in 1.0. Those files get Arena through the default list.</summary>
+    public void MoveOldProcessName()
+    {
+        if (!string.IsNullOrWhiteSpace(ProcessName) &&
+            !GetUsableProcessNames().Contains(CleanProcessName(ProcessName), StringComparer.OrdinalIgnoreCase))
+            ProcessNames = [.. GetUsableProcessNames(), CleanProcessName(ProcessName)];
+        ProcessName = null;
+    }
 
     /// <summary>Presets with a name; tolerates gaps in a hand-edited file.</summary>
     public List<Preset> GetUsablePresets() =>
@@ -113,6 +140,7 @@ public sealed class Config
                 error = "the file contains no settings";
                 return false;
             }
+            loaded.MoveOldProcessName();
             config = loaded;
             return true;
         }
