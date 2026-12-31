@@ -302,3 +302,12 @@ Run any of these with `dotnet run --project tools/<name>`.
 - `ReadIntelColor` — read-only: asks Intel's control library about each display's color pipeline. Needs a recent Intel driver.
 - `TryColorFilter` — applies Windows' full-screen saturation filter for a few seconds, then removes it. Example: `TryColorFilter 1.8 10`. Add `no-reset` to check that Windows removes it when the program ends.
 - `match-chart.html` — chart for matching curves by eye.
+
+## License
+
+Copyright (C) 2026 scoolice
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of version 3 of the GNU General Public License, as published by the
+Free Software Foundation. It comes with **no warranty**, to the extent the law
+allows. See [LICENSE](LICENSE) for the full terms.
