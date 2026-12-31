@@ -1,9 +1,11 @@
 # Tarkov Gamma Adjuster
 
-A Windows tray app that watches for Escape From Tarkov or Tarkov Arena gaining/losing
-foreground focus and swaps the display's Gamma/Brightness/Contrast (via the
+A Windows tray app that watches for Escape From Tarkov, Tarkov Arena or any other
+program you add gaining/losing foreground focus and swaps the display's Gamma/Brightness/Contrast (via the
 same low-level API NVIDIA Control Panel uses) accordingly, restoring your
-normal settings the instant you tab out.
+normal settings the instant you tab out (or keeping them on, if you prefer).
+
+Where this page says "Tarkov", the same goes for any game in your list.
 
 ## ⚠️ Read this before running with real values
 
@@ -60,7 +62,8 @@ More detail in [If your display goes black](#if-your-display-goes-black-or-shows
   also deleted automatically.
 - **Off and on**: `Ctrl+Alt+Home` instantly puts the display back to normal and
   keeps it that way. `Ctrl+Alt+End` turns the app back on. Pressing Home twice
-  never turns it on. The tray menu can do both too.
+  never turns it on. The tray menu can do both too. This page uses the default
+  keys; you can [change them](#keybinds).
 - **Errors**: if any display call fails, times out or fails the check, for
   gamma or vibrance, at startup or mid-game, the app puts colors back to
   normal and shows a message, then closes. The message has buttons to open
@@ -98,14 +101,48 @@ Brightness 0.01, Contrast 1.02) and work up from there.
    folder. Nothing else needs installing (64-bit Windows 10 or 11).
 2. Run `TarkovGammaAdjuster.exe`. Windows may warn about an unknown publisher,
    because the exe isn't signed.
-3. Right-click the tray icon to pick a preset (double-click it to edit them), then switch to Tarkov. Read
+3. Right-click the tray icon to pick a preset (double-click it for settings), then switch to Tarkov. Read
    the warning at the top first.
 
 To update, replace only the exe and keep your `config.json`. Test mode from
 1.0 is gone: an `IdentityTestMode` line left in your `config.json` is ignored.
 
-To start it when you sign in, tick **Start with Windows** in the tray menu. If you
+To start it when you sign in, tick **Start with Windows** in Settings, on the **Behavior** tab. If you
 move the app's folder, tick it again.
+
+## Other games
+
+Double-click the tray icon and open the **App List** tab. Type the game's `.exe`
+name, open the list to pick a program that's running, or browse for it. Changes are
+saved and used right away. All games use the preset that's selected.
+
+The app only looks at which program is in front. It doesn't open, read or change
+the game itself.
+
+## Keeping the colors on when you tab out
+
+Tick **Keep colors on when I tab out** in the tray menu, or press `Ctrl+Alt+Page Up`. The colors then stay on the
+game's monitor until you untick it, close the game, turn the app off
+(`Ctrl+Alt+Home`) or exit it. **Restore default gamma now** puts them back to normal
+until you next switch to the game. If vibrance uses the Windows color filter, all
+monitors stay changed.
+
+## Keybinds
+
+Double-click the tray icon and open the **Keybinds** tab. Click a key, then
+press the new one. Changes are saved and used right away.
+
+| Default | What it does |
+|---|---|
+| `Ctrl+Alt+Home` | Turn off (normal colors at once) |
+| `Ctrl+Alt+End` | Turn on |
+| `Ctrl+Alt+Page Down` | Next preset |
+| `Ctrl+Alt+Page Up` | Keep colors on when you tab out: on or off |
+
+Games and other programs don't get these keys while the app runs. That's why most
+keys need Ctrl or Alt with them; F1 to F24, Pause and Scroll Lock work alone. The off
+key can be changed but not removed, since it's your way out if the screen looks
+wrong. If it can't be used when the app starts, `Ctrl+Alt+Home` is used instead.
 
 ## Build & run
 
@@ -135,13 +172,22 @@ dotnet publish -c Release -r win-x64 --self-contained true
   "Gamma": 1.35,
   "Brightness": 0.06,
   "Contrast": 1.15,
+  "KeepOnWhenTabbedOut": false,
+  "Hotkeys": {
+    "TurnOff": "Ctrl+Alt+Home",
+    "TurnOn": "Ctrl+Alt+End",
+    "NextPreset": "Ctrl+Alt+Page Down",
+    "KeepOn": "Ctrl+Alt+Page Up"
+  },
   "WatchdogIntervalSeconds": 5,
   "ApplyTimeoutMilliseconds": 1500
 }
 ```
 
-- `ProcessNames`: the games to watch for. Tarkov and Tarkov Arena are both
-  included, and use the same presets. The single `ProcessName` from 1.0 still works.
+- `ProcessNames`: the games to watch for (see [Other games](#other-games)). Tarkov
+  and Tarkov Arena are included. The single `ProcessName` from 1.0 still works.
+- `KeepOnWhenTabbedOut`: `true` keeps the colors on while the game is open but not in front.
+- `Hotkeys`: see [Keybinds](#keybinds). `""` means no key.
 - `WatchdogIntervalSeconds`: how often the app checks the display and corrects
   it if needed. Changing it requires a restart.
 - `ApplyTimeoutMilliseconds`: how long a single gamma-ramp write is allowed
@@ -155,7 +201,7 @@ dotnet publish -c Release -r win-x64 --self-contained true
   (which removes the Windows filter), then set Digital vibrance back in NVIDIA
   Control Panel.
 - `ShowPresetName`: shows the preset's name on screen for a moment when you switch
-  with the hotkey. It is an ordinary small window and doesn't touch the game. Set it
+  with the hotkey, and a short note when you use the keep-colors-on key. It is an ordinary small window and doesn't touch the game. Set it
   to `false` if you'd rather have nothing drawn over the game.
 - `VibranceMethod`: `"Auto"` (the default) uses NVIDIA where it works and the
   Windows color filter elsewhere. `"Nvidia"` never uses the filter. `"Windows"`
@@ -167,14 +213,13 @@ dotnet publish -c Release -r win-x64 --self-contained true
 `Ctrl+Alt+Page Down` to switch to the next one, including in-game. The choice is
 copied into `Gamma` / `Brightness` / `Contrast` / `Vibrance` and saved.
 
-To make your own, double-click the tray icon, or right-click it and choose
-**Edit presets...**:
+To make your own, double-click the tray icon and open the **Presets** tab:
 
 1. Click **New**. It starts as a copy of the selected preset.
 2. Type a name and move the sliders. Your changes show on screen as you make
    them: on Tarkov's monitor if the game is open and not minimized, otherwise on
-   the monitor this window is on. The screen goes back to normal when you click
-   another window or close this one. Tick **Vibrance** to include it in the preset.
+   the monitor this window is on. The screen goes back to normal when you open
+   another tab or window, or close this one. Tick **Vibrance** to include it in the preset.
    The sliders stop where Windows would refuse the values.
 3. Click **Save and use** to use it in Tarkov. The window can stay open, so you can
    tab back out and adjust.
@@ -186,7 +231,7 @@ until you save.
 
 The editor doesn't allow a preset so strong that Windows may refuse it, and lowers
 any it finds in your list (nothing is kept until you save). You can also
-edit the list in `config.json` and choose Reload config. If a preset there is too
+edit the list in `config.json` and choose **Reload config** on the **Behavior** tab. If a preset there is too
 strong, the app says so and keeps gamma normal while it's selected:
 
 ```json
@@ -219,12 +264,17 @@ To read a specific monitor's ramp with the read-only tool, run
 - `VibranceChooser.cs` — picks one of the two
 - `VibranceApplier.cs` — the single worker that decides when to change vibrance
 - `RampMarker.cs` — crash-recovery file (`active-ramp.json`)
+- `Hotkeys.cs` — the hotkey settings, and which keys can be used
+- `SettingsWindow.cs` — the settings window and its tabs
+- `KeybindsPage.cs` — the Keybinds tab
 - `HotkeyWindow.cs` — invisible window owning the hotkeys
 - `OnOffSwitch.cs` — tells "turned off by you" (reversible) from "stopped by a failure" (until restart)
 - `DisplayHelper.cs` — finds the display Tarkov's window is on (or the primary) and identifies monitors
 - `NativeMethods.cs` — P/Invoke declarations
 - `MonitorMoveDetector.cs` — spots Tarkov's window moving to another monitor
-- `PresetEditor.cs` — the Edit presets window
+- `AppListPage.cs` — the App List tab
+- `BehaviorPage.cs` — the Behavior tab
+- `PresetEditor.cs` — the Presets tab
 - `app.ico` — the app and tray icon
 - `PresetFile.cs` — reads and writes exported presets
 - `PresetPopup.cs` — shows the preset's name after switching
@@ -238,7 +288,7 @@ To read a specific monitor's ramp with the read-only tool, run
 dotnet run --project tests
 ```
 
-Takes a few seconds. The tests use pretend monitors, including ones that refuse
+Takes a few seconds. To run one group, add part of its name: `dotnet run --project tests -- vibrance`. The tests use pretend monitors, including ones that refuse
 changes, get stuck or are unplugged, so they never change your real display. Run
 them after every change.
 

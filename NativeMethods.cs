@@ -109,6 +109,9 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern nint GetForegroundWindow();
 
+    [DllImport("user32.dll")]
+    public static extern nint GetShellWindow(); // the desktop; used by the tests
+
     // ---- Which monitor a window is on ----
 
     // Returns 0 instead of guessing a monitor when the window isn't on any.
@@ -149,10 +152,8 @@ internal static class NativeMethods
     public const int WM_HOTKEY = 0x0312;
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
     public const uint MOD_NOREPEAT = 0x4000; // holding the keys counts as one press
-    public const uint VK_HOME = 0x24;
-    public const uint VK_END = 0x23;
-    public const uint VK_NEXT = 0x22; // Page Down
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool RegisterHotKey(nint hWnd, int id, uint fsModifiers, uint vk);

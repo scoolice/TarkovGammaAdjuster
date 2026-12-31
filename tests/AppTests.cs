@@ -15,23 +15,99 @@ internal static class AppTests
         Hotkeys();
         Popup();
         StartWithWindows();
+        BehaviorTab();
         LogFile();
     }
 
     private static void Hotkeys()
     {
-        int off = 0, on = 0, next = 0;
-        using var window = new HotkeyWindow();
-        window.TurnOffPressed += () => off++;
-        window.TurnOnPressed += () => on++;
-        window.NextPresetPressed += () => next++;
+        // Pretend registrations, so your real keys aren't touched.
+        var registered = new Dictionary<int, Keys>();
+        var taken = new HashSet<Keys>(); // by another program
+        uint lastModifiers = 0;
+        var pressed = new List<HotkeyAction>();
+        using var window = new HotkeyWindow((_, id, modifiers, key) =>
+        {
+            lastModifiers = modifiers;
+            var keys = (Keys)key | ((modifiers & 2) != 0 ? Keys.Control : 0) | ((modifiers & 1) != 0 ? Keys.Alt : 0) | ((modifiers & 4) != 0 ? Keys.Shift : 0);
+            return !taken.Contains(keys) && !registered.ContainsValue(keys) && registered.TryAdd(id, keys);
+        }, (_, id) => registered.Remove(id));
+        window.Pressed += pressed.Add;
         window.Show();
-        SendMessage(window.Handle, NativeMethods.WM_HOTKEY, 0xB00, 0);
-        Check("Home only turns off", (off, on, next) == (1, 0, 0));
-        SendMessage(window.Handle, NativeMethods.WM_HOTKEY, 0xB02, 0);
-        Check("End only turns on", (off, on, next) == (1, 1, 0));
-        SendMessage(window.Handle, NativeMethods.WM_HOTKEY, 0xB01, 0);
-        Check("Page Down only switches preset", (off, on, next) == (1, 1, 1));
+        void Press(Keys keys)
+        {
+            pressed.Clear();
+            foreach (int id in registered.Where(r => r.Value == keys).Select(r => r.Key).ToList())
+                SendMessage(window.Handle, NativeMethods.WM_HOTKEY, id, 0);
+        }
+        const Keys CtrlAlt = Keys.Control | Keys.Alt;
+
+        Check("keys: the defaults all work", window.UseAll(new HotkeySettings()) && registered.Count == 4);
+        foreach (var (keys, action) in new[] { (Keys.Home, HotkeyAction.TurnOff), (Keys.End, HotkeyAction.TurnOn),
+                     (Keys.PageDown, HotkeyAction.NextPreset), (Keys.PageUp, HotkeyAction.KeepOn) })
+        {
+            Press(CtrlAlt | keys);
+            Check($"keys: {keys} only does '{Hotkey.Describe(action)}'", pressed.SequenceEqual([action]));
+        }
+
+        Check("keys: the off key can move", window.TrySet(HotkeyAction.TurnOff, Keys.F8) == null && lastModifiers == 0);
+        Press(Keys.F8);
+        Check("keys: the new one works", pressed.SequenceEqual([HotkeyAction.TurnOff]));
+        Press(CtrlAlt | Keys.Home);
+        Check("keys: the old one is free again", pressed.Count == 0 && registered.Count == 4);
+        taken.Add(Keys.F9);
+        Check("keys: one that's taken is refused, and the old one stays",
+            window.TrySet(HotkeyAction.TurnOff, Keys.F9) != null && window.GetKeys(HotkeyAction.TurnOff) == Keys.F8 && registered.ContainsValue(Keys.F8));
+        Check("keys: the same keys twice are refused", window.TrySet(HotkeyAction.TurnOn, Keys.F8)?.Contains("already used") == true);
+        Check("keys: the off key can't be removed", window.TrySet(HotkeyAction.TurnOff, Keys.None) != null && registered.ContainsValue(Keys.F8));
+        Check("keys: others can", window.TrySet(HotkeyAction.KeepOn, Keys.None) == null && registered.Count == 3);
+        Check("keys: normal typing is protected", new[] { Keys.W, Keys.Shift | Keys.W, Keys.D1, CtrlAlt | Keys.Delete, Keys.Alt | Keys.F4, Keys.Escape }
+            .All(k => window.TrySet(HotkeyAction.TurnOn, k) != null));
+
+        // From config.json: swapped keys, a typo, a missing off key, one that's taken.
+        Check("keys: swapped in the file", window.UseAll(new HotkeySettings { TurnOff = "ctrl + alt + end", TurnOn = "Ctrl+Alt+Home" }) &&
+            window.GetKeys(HotkeyAction.TurnOff) == (CtrlAlt | Keys.End) && window.GetKeys(HotkeyAction.TurnOn) == (CtrlAlt | Keys.Home));
+        foreach (string? off in new[] { "Ctrl+Alt+Hoem", "", null, "F9", "W", "+" })
+            Check($"keys: off key '{off}' in the file falls back to Ctrl+Alt+Home",
+                !window.UseAll(new HotkeySettings { TurnOff = off }) && window.GetKeys(HotkeyAction.TurnOff) == Hotkey.DefaultTurnOff);
+        Check("keys: every name can be read back", Enum.GetValues<Keys>().Where(k => k != Keys.None && Hotkey.ToText(k) != "")
+            .All(k => Hotkey.TryParse(Hotkey.ToText(k | CtrlAlt), out var back) && back == (k | CtrlAlt)));
+        KeybindsTab(window);
+    }
+
+    private static void KeybindsTab(HotkeyWindow hotkeys)
+    {
+        hotkeys.UseAll(new HotkeySettings());
+        using var window = new KeybindsPage(hotkeys.GetKeys, hotkeys.TrySet, () =>
+        {
+            hotkeys.UseAll(new HotkeySettings());
+            return null;
+        });
+        var buttons = Field<Dictionary<HotkeyAction, Button>>(window, "_buttons");
+        bool Type(Keys keys)
+        {
+            object[] arguments = [new Message(), keys];
+            return (bool)typeof(KeybindsPage).GetMethod("ProcessCmdKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .Invoke(window, arguments)!;
+        }
+
+        Check("keybinds tab: shows the keys", buttons[HotkeyAction.KeepOn].Text == "Ctrl+Alt+Page Up");
+        Type(Keys.F7);
+        Check("keybinds tab: typing does nothing until a key is clicked", hotkeys.GetKeys(HotkeyAction.KeepOn) == (Keys.Control | Keys.Alt | Keys.PageUp));
+        Call(window, "StartChoosing", HotkeyAction.KeepOn);
+        Type(Keys.ControlKey | Keys.Control);
+        Check("keybinds tab: waits while only Ctrl is held", buttons[HotkeyAction.KeepOn].Text == "Press keys...");
+        Type(Keys.Control | Keys.K);
+        Check("keybinds tab: changed", hotkeys.GetKeys(HotkeyAction.KeepOn) == (Keys.Control | Keys.K) && buttons[HotkeyAction.KeepOn].Text == "Ctrl+K");
+        Call(window, "StartChoosing", HotkeyAction.KeepOn);
+        Type(Keys.Escape);
+        Check("keybinds tab: Esc cancels", buttons[HotkeyAction.KeepOn].Text == "Ctrl+K");
+        bool ignored = !window.TakePressedHotkey(HotkeyAction.TurnOn);
+        Call(window, "StartChoosing", HotkeyAction.KeepOn);
+        Check("keybinds tab: a key in use is explained, not run", ignored && window.TakePressedHotkey(HotkeyAction.TurnOn) &&
+            Field<Label>(window, "_message").Text.Contains("already used for 'Turn on'") && buttons[HotkeyAction.KeepOn].Text == "Ctrl+K");
+        Call(window, "ResetAll");
+        Check("keybinds tab: reset", buttons[HotkeyAction.KeepOn].Text == "Ctrl+Alt+Page Up");
     }
 
     private static void Popup()
@@ -77,6 +153,30 @@ internal static class AppTests
         {
             Registry.CurrentUser.DeleteSubKeyTree(key, throwOnMissingSubKey: false);
         }
+    }
+
+    private static void BehaviorTab()
+    {
+        bool on = false, fails = false;
+        using var page = new BehaviorPage(() => on, wanted =>
+        {
+            if (fails) return "no access";
+            on = wanted;
+            return null;
+        }, () => "reloaded");
+        var box = Field<CheckBox>(page, "_startup");
+        void Click() => Call(box, "OnClick", EventArgs.Empty);
+
+        Click();
+        Check("behavior tab: ticking turns it on", on && box.Checked);
+        Click();
+        Check("behavior tab: and off again", !on && !box.Checked);
+        fails = true;
+        Click();
+        Check("behavior tab: stays unticked if Windows refuses, and says so", !box.Checked && Field<Label>(page, "_message").Text == "no access");
+        on = true;
+        page.ShowState();
+        Check("behavior tab: follows a change made elsewhere", box.Checked);
     }
 
     private static void LogFile()

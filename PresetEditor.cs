@@ -3,12 +3,12 @@ using System.Drawing.Drawing2D;
 namespace TarkovGammaAdjuster;
 
 /// <summary>
-/// Window for making, changing and deleting presets. It never touches the
+/// The Presets tab, for making, changing and deleting presets. It never touches the
 /// display itself: showing changes on screen and saving go through callbacks.
-/// While this window is in front, the values being edited show on screen, from
-/// the first change until another window is chosen or this one closes.
+/// While this page is in view, the values being edited show on screen, from the
+/// first change until another tab or window is chosen or the window closes.
 /// </summary>
-internal sealed class PresetEditor : Form
+internal sealed class PresetEditor : UserControl
 {
     /// <summary>Saves the list and, if a preset is given, uses it. Returns an error, or null if it worked.</summary>
     public delegate string? SaveHandler(List<Preset> presets, Preset? use);
@@ -48,8 +48,8 @@ internal sealed class PresetEditor : Form
 
     private bool _loading; // true while filling the fields, so that isn't taken for an edit
     private bool _unsaved;
-    private bool _previewing; // something was changed or picked, so show it whenever this window is in front
-    private bool _inFront;
+    private bool _previewing; // something was changed or picked, so show it whenever this page is in view
+    private bool _inView;
     private bool _previewWaiting; // changed again since the last time it was sent
     private string? _previewNote;
     private bool _wasLimited; // the last change went past what Windows accepts
@@ -61,26 +61,7 @@ internal sealed class PresetEditor : Form
         _showOnScreen = showOnScreen;
         _previewTimer.Tick += (_, _) => PreviewTimerTick();
 
-        Text = "Tarkov Gamma - Edit presets";
-        AutoScaleMode = AutoScaleMode.Dpi;
-        AutoScaleDimensions = new SizeF(96, 96);
-        ClientSize = new Size(680, 500);
-        MinimumSize = new Size(600, 480);
-        StartPosition = FormStartPosition.CenterScreen;
-        MaximizeBox = false;
-
         BuildLayout();
-
-        var active = getActive();
-        var lowered = new List<string>();
-        foreach (var preset in presets)
-        {
-            // Only possible if config.json was edited by hand.
-            var allowed = GammaRampBuilder.LimitPreset(preset);
-            if (!allowed.HasSameValues(preset)) lowered.Add($"'{preset.Name}'");
-            _list.Items.Add(new Row(preset, allowed));
-        }
-        _unsaved = lowered.Count > 0;
 
         _gamma.Limit = v => Limit(v, (p, x) => p with { Gamma = x }, p => p.Gamma);
         _brightness.Limit = v => Limit(v, (p, x) => p with { Brightness = x }, p => p.Brightness);
@@ -102,14 +83,32 @@ internal sealed class PresetEditor : Form
             FieldsChanged();
         };
 
+        ShowPresets(presets);
+    }
+
+    /// <summary>Fills the list, also after config.json was reloaded. Drops unsaved changes.</summary>
+    public void ShowPresets(IEnumerable<Preset> presets)
+    {
+        var active = _getActive();
+        var lowered = new List<string>();
+        _list.Items.Clear();
+        foreach (var preset in presets)
+        {
+            // Only possible if config.json was edited by hand.
+            var allowed = GammaRampBuilder.LimitPreset(preset);
+            if (!allowed.HasSameValues(preset)) lowered.Add($"'{preset.Name}'");
+            _list.Items.Add(new Row(preset, allowed));
+        }
+        _unsaved = lowered.Count > 0;
+
         if (_list.Items.Count > 0)
             _list.SelectedIndex = Math.Max(0, Rows.ToList().FindIndex(r => r.Saved == active));
         ShowSelected();
-        _previewing = false; // opening the window shouldn't change the screen by itself
+        _previewing = false; // filling the list shouldn't change the screen by itself
 
         ShowMessage(lowered.Count > 0
             ? $"Too strong for Windows, so lowered: {string.Join(", ", lowered)}. Save to keep that."
-            : "Changes show on screen while this window is in front. Tarkov uses them once you save.");
+            : "Changes show on screen while this page is open. Your games use them once you save.");
     }
 
     private IEnumerable<Row> Rows => _list.Items.Cast<Row>();
@@ -132,7 +131,7 @@ internal sealed class PresetEditor : Form
         AddField("Contrast", _contrast);
         AddField(_changeVibrance, _vibrance);
         new ToolTip().SetToolTip(_changeVibrance, "Color strength, same scale as NVIDIA Control Panel (50 is normal). " +
-            "Without NVIDIA it changes all monitors, not just Tarkov's. The bars below don't show it.");
+            "Without NVIDIA it changes all monitors, not just the game's. The bars below don't show it.");
         new ToolTip().SetToolTip(_preview, "While your changes show on this monitor, these are plain bars seen through them.");
         _fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _fields.Controls.Add(_preview, 0, _fields.RowCount++);
@@ -152,10 +151,8 @@ internal sealed class PresetEditor : Form
         saveAndUse.Click += (_, _) => Save(useSelected: true);
         var saveOnly = new Button { Text = "Save", AutoSize = true };
         saveOnly.Click += (_, _) => Save(useSelected: false);
-        var close = new Button { Text = "Close", AutoSize = true };
-        close.Click += (_, _) => Close();
         var saveButtons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
-        saveButtons.Controls.AddRange([close, saveOnly, saveAndUse]);
+        saveButtons.Controls.AddRange([saveOnly, saveAndUse]);
 
         root.Controls.Add(_list, 0, 0);
         root.Controls.Add(_fields, 1, 0);
@@ -245,7 +242,7 @@ internal sealed class PresetEditor : Form
     /// <summary>Sends the values now, or when the timer ticks if they were sent a moment ago.</summary>
     private void SendPreview()
     {
-        if (!_previewing || !_inFront) return;
+        if (!_previewing || !_inView) return;
         if (_previewTimer.Enabled)
         {
             _previewWaiting = true;
@@ -264,40 +261,24 @@ internal sealed class PresetEditor : Form
         if (_previewWaiting) SendPreview();
     }
 
-    private void PausePreview()
+    /// <summary>Whether this tab is open and its window is in front.</summary>
+    public void SetInView(bool inView)
     {
-        _inFront = false;
+        if (inView == _inView) return;
+        _inView = inView;
+        if (inView)
+        {
+            SendPreview();
+            return;
+        }
         _previewWaiting = false;
         _previewTimer.Stop();
         _preview.ShownOnScreen = false;
         if (_previewing) _showOnScreen(null);
     }
 
-    protected override void OnActivated(EventArgs e)
-    {
-        base.OnActivated(e);
-        _inFront = true;
-        SendPreview();
-    }
-
-    protected override void OnDeactivate(EventArgs e)
-    {
-        PausePreview();
-        base.OnDeactivate(e);
-    }
-
-    /// <summary>After moving the window: it may be on another monitor now.</summary>
-    protected override void OnResizeEnd(EventArgs e)
-    {
-        base.OnResizeEnd(e);
-        SendPreview();
-    }
-
-    protected override void OnFormClosed(FormClosedEventArgs e)
-    {
-        PausePreview();
-        base.OnFormClosed(e);
-    }
+    /// <summary>The window may be on another monitor now.</summary>
+    public void WindowMoved() => SendPreview();
 
     protected override void Dispose(bool disposing)
     {
@@ -433,15 +414,18 @@ internal sealed class PresetEditor : Form
 
     private void ShowMessage(string text) => _message.Text = text;
 
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    /// <summary>Asks before a reload drops unsaved changes. False means don't reload.</summary>
+    public bool CanReload() => !_unsaved ||
+        MessageBox.Show(this, "Reloading drops your unsaved changes to the presets. Reload anyway?", "Tarkov Gamma - Settings",
+            MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK;
+
+    /// <summary>Asks about unsaved changes. False means the window should stay open.</summary>
+    public bool CanClose()
     {
-        if (_unsaved && e.CloseReason == CloseReason.UserClosing)
-        {
-            var answer = MessageBox.Show(this, "Save your changes to the presets?", Text,
-                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            e.Cancel = answer == DialogResult.Cancel || (answer == DialogResult.Yes && !Save(useSelected: false));
-        }
-        base.OnFormClosing(e);
+        if (!_unsaved) return true;
+        var answer = MessageBox.Show(this, "Save your changes to the presets?", "Tarkov Gamma - Settings",
+            MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        return answer == DialogResult.No || (answer == DialogResult.Yes && Save(useSelected: false));
     }
 
     /// <summary>A slider with a number box beside it, kept in step.</summary>
@@ -541,7 +525,7 @@ internal sealed class PresetEditor : Form
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.None;
             int half = Height / 2;
-            DrawPair(e.Graphics, _shownOnScreen ? "Dark areas, as Tarkov would show them" : "Dark areas (top: normal, bottom: this preset)", 0, half, brightest: 60);
+            DrawPair(e.Graphics, _shownOnScreen ? "Dark areas, as the game would show them" : "Dark areas (top: normal, bottom: this preset)", 0, half, brightest: 60);
             DrawPair(e.Graphics, "Full range", half, half, brightest: 255);
         }
 

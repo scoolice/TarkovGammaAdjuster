@@ -51,7 +51,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly MonitorMoveDetector _moveDetector = new();
     private readonly PresetPopup _presetPopup = new();
     private readonly StartupSetting _startup = new(Environment.ProcessPath!);
-    private PresetEditor? _presetEditor; // null when the window isn't open
+    private SettingsWindow? _settingsWindow; // null when it isn't open
+    private bool _wasKeptOn; // at the last quick check
     private volatile Preset? _preview; // what the editor shows on screen right now, null = nothing
     private volatile nint _editorWindow; // where the preview goes when Tarkov isn't open
     private int _forceNextCheck; // 1 = the next watchdog check writes even if the ramp looks right
@@ -65,7 +66,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             Logger.Log($"config.json could not be read, using safe defaults (file left as is): {configError}");
         }
-        Logger.Log($"Loaded config: watching for {string.Join(", ", _config.GetUsableProcessNames())}, Gamma={_config.Gamma}, " +
+        Logger.Log($"Loaded config: watching for {_config.DescribeGamesForLog()}, KeepOnWhenTabbedOut={_config.KeepOnWhenTabbedOut}, Gamma={_config.Gamma}, " +
                    $"Brightness={_config.Brightness}, Contrast={_config.Contrast}, Vibrance={_config.Vibrance?.ToString() ?? "unchanged"} ({_config.VibranceMethod})");
         _configBroken = !configOk;
 
@@ -95,10 +96,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         // Invisible window that owns the hotkeys. Its events arrive on the UI thread.
         _hotkeyWindow = new HotkeyWindow();
-        _hotkeyWindow.TurnOffPressed += () => TurnOff("Ctrl+Alt+Home");
-        _hotkeyWindow.TurnOnPressed += () => TurnOn("Ctrl+Alt+End");
-        _hotkeyWindow.NextPresetPressed += SwitchToNextPreset;
+        _hotkeyWindow.Pressed += OnHotkeyPressed;
         _hotkeyWindow.Show(); // must be "shown" (even though invisible) to get a handle and pump messages
+        bool offKeyAsAsked = _hotkeyWindow.UseAll(_config.Hotkeys ?? new());
 
         _trayIcon = new NotifyIcon
         {
@@ -115,11 +115,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var statusItem = new ToolStripMenuItem(BuildStatusText()) { Enabled = false };
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
-        var presetsItem = new ToolStripMenuItem("Presets (Ctrl+Alt+Page Down)");
+        var presetsItem = new ToolStripMenuItem(WithKeys("Presets", HotkeyAction.NextPreset));
         FillPresetsMenu(presetsItem);
         menu.Items.Add(presetsItem);
-        menu.Items.Add("Edit presets...", null, (_, _) => OpenPresetEditor());
-        menu.Items.Add("Reload config", null, (_, _) => ReloadConfig());
+        menu.Items.Add("Settings...", null, (_, _) => OpenSettings());
+        var keepOnItem = new ToolStripMenuItem(WithKeys("Keep colors on when I tab out", HotkeyAction.KeepOn));
+        keepOnItem.Click += (_, _) => ToggleKeepOn();
+        menu.Items.Add(keepOnItem);
         menu.Items.Add("Restore default gamma now", null, (_, _) => RestoreNow());
         var onOffItem = new ToolStripMenuItem(BuildOnOffText());
         onOffItem.Click += (_, _) =>
@@ -128,23 +130,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
             else TurnOff("tray menu");
         };
         menu.Items.Add(onOffItem);
-        var startupItem = new ToolStripMenuItem("Start with Windows");
-        startupItem.Click += (_, _) => ToggleStartup();
-        menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitApplication());
         menu.Opening += (_, _) =>
         {
             statusItem.Text = BuildStatusText();
             FillPresetsMenu(presetsItem);
-            startupItem.Checked = IsStartupOn();
+            presetsItem.Text = WithKeys("Presets", HotkeyAction.NextPreset);
+            keepOnItem.Text = WithKeys("Keep colors on when I tab out", HotkeyAction.KeepOn);
+            keepOnItem.Checked = _config.KeepOnWhenTabbedOut;
             onOffItem.Text = BuildOnOffText();
             onOffItem.Enabled = !_switch.HasFailed; // only a restart clears a failure
         };
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.MouseDoubleClick += (_, e) =>
         {
-            if (e.Button == MouseButtons.Left) OpenPresetEditor();
+            if (e.Button == MouseButtons.Left) OpenSettings();
         };
 
         _watcher = new ForegroundWatcher(_config.GetUsableProcessNames());
@@ -171,6 +172,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _quickCheckTimer.Tick += (_, _) =>
         {
             _watcher.Recheck();
+            CheckForClosedGame();
             CheckForMonitorMove();
         };
         _quickCheckTimer.Start();
@@ -180,8 +182,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (!configOk)
         {
             _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
-                "config.json has an error, so nothing will change on screen. Fix the file, then choose Reload config.",
+                "config.json has an error, so nothing will change on screen. Fix the file, then choose Reload config in Settings under Behavior.",
                 ToolTipIcon.Warning);
+        }
+        else if (!offKeyAsAsked)
+        {
+            ShowOffKeyMessage();
         }
         else if (_valuesTooStrong)
         {
@@ -199,7 +205,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         TimeSpan.FromMilliseconds(Math.Max(_config.ApplyTimeoutMilliseconds, 250));
 
     private bool ShouldShowTarkovColors() =>
-        CanShowColors && (_tarkovCurrentlyFocused || _preview != null);
+        CanShowColors && (_tarkovCurrentlyFocused || IsKeptOn || _preview != null);
+
+    /// <summary>
+    /// The game isn't in front but still open, and the user wants its colors to
+    /// stay. Doesn't look at the off switch; CanShowColors does. Any thread.
+    /// </summary>
+    private bool IsKeptOn => !_tarkovCurrentlyFocused && _config.KeepOnWhenTabbedOut && _watcher?.IsTargetOpen == true;
 
     private bool CanShowColors => _checkPassed && !_configBroken && _switch.AllowsChanges && !_exiting;
 
@@ -232,7 +244,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void ShowTooStrongMessage() =>
         _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
             "These values are too strong and Windows may refuse them, so gamma stays normal. " +
-            "Pick another preset, or lower them in Edit presets.", ToolTipIcon.Warning);
+            "Pick another preset, or lower them in Settings.", ToolTipIcon.Warning);
 
     private string BuildTrayText()
     {
@@ -242,6 +254,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         string state = _switch.HasFailed ? "STOPPED, restart app"
             : _switch.IsOff ? "off"
             : _tarkovCurrentlyFocused ? "active"
+            : IsKeptOn ? "staying on"
             : "idle";
         return $"Tarkov Gamma{mode} - {state}";
     }
@@ -279,7 +292,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private string BuildStatusText()
     {
         if (_configBroken)
-            return "config.json has an error: fix it, then Reload config";
+            return "config.json has an error: fix it, then Settings > Behavior > Reload config";
         if (!_checkPassed && !_switch.HasFailed)
             return "Checking your display...";
 
@@ -292,7 +305,49 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private string BuildOnOffText()
     {
         if (_switch.HasFailed) return "Stopped after a display problem (restart the app)";
-        return _switch.IsOff ? "Turn on (Ctrl+Alt+End)" : "Turn off (Ctrl+Alt+Home)";
+        return _switch.IsOff ? WithKeys("Turn on", HotkeyAction.TurnOn) : WithKeys("Turn off", HotkeyAction.TurnOff);
+    }
+
+    /// <summary>Adds the action's hotkey in brackets, if it has one.</summary>
+    private string WithKeys(string text, HotkeyAction action)
+    {
+        string keys = Hotkey.ToText(_hotkeyWindow.GetKeys(action));
+        return keys.Length == 0 ? text : $"{text} ({keys})";
+    }
+
+    /// <summary>How to turn the app back on, for messages.</summary>
+    private string HowToTurnOn()
+    {
+        string keys = Hotkey.ToText(_hotkeyWindow.GetKeys(HotkeyAction.TurnOn));
+        return keys.Length == 0 ? "Use the tray menu to turn it back on." : $"Press {keys} to turn it back on.";
+    }
+
+    private void ShowOffKeyMessage()
+    {
+        string keys = Hotkey.ToText(_hotkeyWindow.GetKeys(HotkeyAction.TurnOff));
+        _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
+            keys.Length == 0
+                ? "The off key is taken by another program, so there is none right now. Choose one in Settings under Keybinds, or use the tray menu."
+                : $"Your off key couldn't be used, so it's {keys} for now. You can change it in Settings under Keybinds.",
+            ToolTipIcon.Warning);
+    }
+
+    private void OnHotkeyPressed(HotkeyAction action)
+    {
+        // Before anything else, and also while choosing keys: it has to work always.
+        if (action == HotkeyAction.TurnOff) TurnOff("hotkey");
+        if (_settingsWindow?.Keybinds.TakePressedHotkey(action) == true) return;
+
+        switch (action)
+        {
+            case HotkeyAction.TurnOn: TurnOn("hotkey"); break;
+            case HotkeyAction.NextPreset: SwitchToNextPreset(); break;
+            case HotkeyAction.KeepOn:
+                ToggleKeepOn();
+                if (_config.ShowPresetName)
+                    ShowPopup(_config.KeepOnWhenTabbedOut ? "Colors stay on when you tab out" : "Colors go back to normal when you tab out");
+                break;
+        }
     }
 
     /// <summary>
@@ -311,7 +366,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _trayIcon.Text = BuildTrayText();
             if (wasOn)
                 _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
-                    "Off. Your display is back to normal. Press Ctrl+Alt+End to turn it back on.",
+                    $"Off. Your display is back to normal. {HowToTurnOn()}",
                     ToolTipIcon.Info);
         });
     }
@@ -347,7 +402,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _applier.Request(tarkovFocused ? "Tarkov focused" : "Tarkov lost focus", force: true);
+        // Not forced when the colors stay: they are already showing, so this only
+        // writes if switching windows reset them.
+        if (IsKeptOn) _applier.Request("Tarkov lost focus, keeping colors on", force: false);
+        else _applier.Request(tarkovFocused ? "Tarkov focused" : "Tarkov lost focus", force: true);
         _vibrance.Request();
         _trayIcon.Text = BuildTrayText();
     }
@@ -357,6 +415,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
         bool force = Interlocked.Exchange(ref _forceNextCheck, 0) == 1;
         _applier.Request(force ? "display settings changed" : "watchdog check", force);
         _vibrance.Request();
+    }
+
+    /// <summary>
+    /// A game that closes in the background causes no focus change, so its colors
+    /// would stay until the watchdog notices.
+    /// </summary>
+    private void CheckForClosedGame()
+    {
+        bool keptOn = IsKeptOn;
+        if (_wasKeptOn && !keptOn && !_tarkovCurrentlyFocused)
+        {
+            _applier.Request("colors no longer kept on", force: false);
+            _vibrance.Request();
+            _trayIcon.Text = BuildTrayText();
+        }
+        _wasKeptOn = keptOn;
     }
 
     /// <summary>Only looks at where the window is. Asks for a write once per actual move.</summary>
@@ -498,12 +572,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         // Also covers a missed focus event that left us thinking Tarkov is focused.
         _tarkovCurrentlyFocused = false;
+        _watcher.ForgetTarget(); // or "keep colors on" would bring them straight back
         _applier.Request("manual restore", force: true);
         _vibrance.Request();
         _trayIcon.Text = BuildTrayText();
     }
 
-    /// <summary>Rebuilt each time the menu opens, since Reload config can change the list.</summary>
+    /// <summary>Rebuilt each time the menu opens, since the settings window can change the list.</summary>
     private void FillPresetsMenu(ToolStripMenuItem presetsItem)
     {
         presetsItem.DropDownItems.Clear();
@@ -523,25 +598,24 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var next = _config.FindNextPreset();
         if (next == null) return;
         SwitchToPreset(next);
-        if (_config.ShowPresetName) ShowPresetName(next.Name);
+        if (_config.ShowPresetName) ShowPopup(next.Name, _valuesTooStrong ? " (too strong, not used)" : "");
     }
 
-    private void ShowPresetName(string name)
+    private void ShowPopup(string text, string extraNote = "")
     {
         try
         {
             string note = _configBroken ? " (config error)"
                 : !_checkPassed ? " (checking display)"
                 : !_switch.AllowsChanges ? " (off)"
-                : _valuesTooStrong ? " (too strong, not used)"
-                : "";
+                : extraNote;
             nint window = _watcher.TargetWindow;
             var screen = window != 0 && NativeMethods.IsWindow(window) ? Screen.FromHandle(window) : Screen.PrimaryScreen;
-            if (screen != null) _presetPopup.ShowText(name + note, screen.Bounds);
+            if (screen != null) _presetPopup.ShowText(text + note, screen.Bounds);
         }
         catch (Exception ex)
         {
-            Logger.Log($"Preset name not shown: {ex.Message}"); // only a nicety, so carry on
+            Logger.Log($"Popup not shown: {ex.Message}"); // only a nicety, so carry on
         }
     }
 
@@ -558,19 +632,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private void ToggleStartup()
+    /// <summary>Called by the Behavior page. Returns an error, or null if it worked.</summary>
+    private string? SetStartup(bool on)
     {
         try
         {
-            bool on = !_startup.IsOn;
             _startup.Set(on);
             Logger.Log($"Start with Windows turned {(on ? "on" : "off")}.");
+            return null;
         }
         catch (Exception ex)
         {
             Logger.Log($"Could not change Start with Windows: {ex.Message}");
-            _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
-                "Could not change Start with Windows. See debug.log.", ToolTipIcon.Warning);
+            return $"Could not change it: {ex.Message}";
         }
     }
 
@@ -584,37 +658,93 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (_valuesTooStrong) ShowTooStrongMessage();
         Logger.Log($"Preset '{preset.Name}' selected: Gamma={preset.Gamma}, Brightness={preset.Brightness}, Contrast={preset.Contrast}, Vibrance={preset.Vibrance?.ToString() ?? "unchanged"}.");
 
-        // Remember the choice. Start from the file so other edits in it are kept.
+        ChangeConfigFile(file => file.UsePreset(preset)); // remember the choice
+    }
+
+    /// <summary>Changes one thing in config.json, keeping other edits in it. Returns an error, or null if it worked.</summary>
+    private static string? ChangeConfigFile(Action<Config> change)
+    {
         if (!Config.TryLoad(out var onDisk, out string error))
         {
-            Logger.Log($"Preset choice not saved, config.json could not be read: {error}");
-            return;
+            Logger.Log($"Not saved, config.json could not be read: {error}");
+            return $"config.json has an error. {error}";
         }
         try
         {
-            onDisk.UsePreset(preset);
+            change(onDisk);
             onDisk.Save();
+            return null;
         }
         catch (Exception ex)
         {
-            Logger.Log($"Preset choice not saved: {ex.Message}");
+            Logger.Log($"config.json not saved: {ex.Message}");
+            return ex.Message;
         }
     }
 
-    private void OpenPresetEditor()
+    private void ToggleKeepOn()
     {
-        if (_presetEditor != null)
-        {
-            _presetEditor.WindowState = FormWindowState.Normal;
-            _presetEditor.Activate();
-            return;
-        }
+        bool on = !_config.KeepOnWhenTabbedOut;
+        _config.KeepOnWhenTabbedOut = on;
+        Logger.Log($"Keep colors on when tabbed out: {(on ? "on" : "off")}.");
+        _applier.Request("keep-on setting changed", force: false);
+        _vibrance.Request();
+        _trayIcon.Text = BuildTrayText();
+        if (ChangeConfigFile(file => file.KeepOnWhenTabbedOut = on) != null)
+            _trayIcon.ShowBalloonTip(3000, "Tarkov Gamma Adjuster",
+                "Changed for now, but it could not be saved for next time. See debug.log.", ToolTipIcon.Warning);
+    }
 
-        _presetEditor = new PresetEditor(_config.GetUsablePresets(), _config.FindActivePreset, SavePresets, ShowPreview);
-        _editorWindow = _presetEditor.Handle;
-        _presetEditor.FormClosed += (_, _) => _presetEditor = null;
-        _presetEditor.Show();
-        _presetEditor.Activate();
+    /// <summary>Called by the App List page. Returns an error, or null if it worked.</summary>
+    private string? SaveGames(List<string> names)
+    {
+        if (ChangeConfigFile(file => file.ProcessNames = names) is { } error) return error;
+        _config.ProcessNames = names;
+        _watcher.SetTargets(_config.GetUsableProcessNames());
+        Logger.Log($"Games changed. Watching for {_config.DescribeGamesForLog()}.");
+        return null;
+    }
+
+    /// <summary>Called by the Keybinds page. Returns an error, or null if it worked.</summary>
+    private string? ChangeHotkey(HotkeyAction action, Keys keys)
+    {
+        var before = _hotkeyWindow.GetKeys(action);
+        if (_hotkeyWindow.TrySet(action, keys) is { } problem) return problem;
+        if (ChangeConfigFile(file => (file.Hotkeys ??= new()).Set(action, Hotkey.ToText(keys))) is { } error)
+        {
+            _hotkeyWindow.TrySet(action, before);
+            return $"Not saved: {error}";
+        }
+        Logger.Log($"Hotkey for '{Hotkey.Describe(action)}' changed to {(keys == Keys.None ? "none" : Hotkey.ToText(keys))}.");
+        return null;
+    }
+
+    private string? ResetHotkeys()
+    {
+        var defaults = new HotkeySettings();
+        if (ChangeConfigFile(file => file.Hotkeys = defaults) is { } error) return $"Not saved: {error}";
+        _hotkeyWindow.UseAll(defaults);
+        return Enum.GetValues<HotkeyAction>().Any(a => _hotkeyWindow.GetKeys(a) == Keys.None)
+            ? "Reset, but the ones showing None are taken by another program."
+            : null;
+    }
+
+    /// <summary>Opens the settings window or brings it to the front.</summary>
+    private void OpenSettings()
+    {
+        if (_settingsWindow == null)
+        {
+            _settingsWindow = new SettingsWindow(
+                new PresetEditor(_config.GetUsablePresets(), _config.FindActivePreset, SavePresets, ShowPreview),
+                new KeybindsPage(_hotkeyWindow.GetKeys, ChangeHotkey, ResetHotkeys),
+                new AppListPage(_config.GetUsableProcessNames(), SaveGames),
+                new BehaviorPage(IsStartupOn, SetStartup, ReloadConfig));
+            _editorWindow = _settingsWindow.Handle;
+            _settingsWindow.FormClosed += (_, _) => _settingsWindow = null;
+        }
+        _settingsWindow.Show();
+        _settingsWindow.WindowState = FormWindowState.Normal;
+        _settingsWindow.Activate();
     }
 
     /// <summary>Gives the worker the ramp to use: the preview while there is one, otherwise the current values.</summary>
@@ -626,7 +756,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     /// <summary>
-    /// Called by the preset editor while its window is in front, at most about ten
+    /// Called by the Presets page while it is in view, at most about ten
     /// times a second. Null stops the preview. Uses the same worker, checks and
     /// off switch as the game does.
     /// </summary>
@@ -649,7 +779,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _preview = preset;
         if (!CanShowColors)
         {
-            return new(false, _switch.IsOff ? "The app is off, so changes don't show on screen (Ctrl+Alt+End turns it on)."
+            return new(false, _switch.IsOff ? $"The app is off, so changes don't show on screen. {HowToTurnOn()}"
                 : _configBroken ? "config.json has an error, so changes don't show on screen."
                 : "Changes don't show on screen yet.");
         }
@@ -660,7 +790,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         return new(shownOn == NativeMethods.MonitorFromWindow(_editorWindow, NativeMethods.MONITOR_DEFAULTTONULL), null);
     }
 
-    /// <summary>Called by the preset editor. Returns an error, or null if it worked.</summary>
+    /// <summary>Called by the Presets page. Returns an error, or null if it worked.</summary>
     private string? SavePresets(List<Preset> presets, Preset? use)
     {
         // Start from the file so other edits in it are kept.
@@ -682,20 +812,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
         return null;
     }
 
-    private void ShowConfigError(string error)
-    {
-        Logger.Log($"config.json could not be read, keeping current settings: {error}");
-        _trayIcon.ShowBalloonTip(5000, "Tarkov Gamma Adjuster",
-            $"config.json has an error. Nothing was changed. {error}", ToolTipIcon.Warning);
-    }
-
-    private void ReloadConfig()
+    /// <summary>Called by the Behavior page. Returns what to tell the user.</summary>
+    private string ReloadConfig()
     {
         if (!Config.TryLoad(out var fresh, out string error))
         {
-            ShowConfigError(error);
-            return;
+            Logger.Log($"config.json could not be read, keeping current settings: {error}");
+            return $"config.json has an error. Nothing was changed. {error}";
         }
+        if (_settingsWindow?.Presets.CanReload() == false) return "Not reloaded.";
 
         _config.Gamma = fresh.Gamma;
         _config.Brightness = fresh.Brightness;
@@ -708,16 +833,23 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _config.ApplyTimeoutMilliseconds = fresh.ApplyTimeoutMilliseconds;
 
         _config.ProcessNames = fresh.ProcessNames;
-        _watcher.TargetProcessNames = _config.GetUsableProcessNames();
+        _config.KeepOnWhenTabbedOut = fresh.KeepOnWhenTabbedOut;
+        _watcher.SetTargets(_config.GetUsableProcessNames());
+        bool offKeyAsAsked = _hotkeyWindow.UseAll(fresh.Hotkeys ?? new());
+        // Or the window would still show, and save, the old list.
+        _settingsWindow?.AppList.ShowNames(_config.GetUsableProcessNames());
+        _settingsWindow?.Keybinds.ShowKeys();
+        _settingsWindow?.Presets.ShowPresets(_config.GetUsablePresets());
 
         UpdateRamp();
         _configBroken = false;
         _applier.Request("config reloaded", force: false);
         _vibrance.Request();
-        Logger.Log($"Config reloaded. Watching for {string.Join(", ", _config.GetUsableProcessNames())}.");
-        if (_valuesTooStrong) ShowTooStrongMessage();
-        else _trayIcon.ShowBalloonTip(1500, "Tarkov Gamma Adjuster", "Config reloaded.", ToolTipIcon.Info);
+        Logger.Log($"Config reloaded. Watching for {_config.DescribeGamesForLog()}. KeepOnWhenTabbedOut={_config.KeepOnWhenTabbedOut}.");
+        if (!offKeyAsAsked) ShowOffKeyMessage();
+        else if (_valuesTooStrong) ShowTooStrongMessage();
         _trayIcon.Text = BuildTrayText();
+        return "config.json was reloaded.";
     }
 
     private void ExitApplication()
@@ -740,7 +872,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         _watcher.Dispose();
         _presetPopup.Dispose();
-        _presetEditor?.Dispose(); // no "save changes?" prompt, which could cancel the exit
+        _settingsWindow?.Dispose(); // no "save changes?" prompt, which could cancel the exit
         _hotkeyWindow.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();

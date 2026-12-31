@@ -25,7 +25,10 @@ internal static class PresetTests
         Check("config.json keeps presets", reloaded.Presets.SequenceEqual(new Config().Presets));
         var old = JsonSerializer.Deserialize<Config>("""{"Gamma":1.6,"Brightness":0.02,"Contrast":1.05}""")!;
         Check("older config.json still works", old.Vibrance == null && old.ShowPresetName && old.FindActivePreset()?.Name == "Bright shadows");
+        Check("older config.json gets the default keys", old.Hotkeys.KeepOn == "Ctrl+Alt+Page Up" && old.Hotkeys.TurnOff == "Ctrl+Alt+Home");
         GameNames();
+        AnyGame();
+        GamesList();
     }
 
     private static void GameNames()
@@ -49,6 +52,74 @@ internal static class PresetTests
         using var watcher = new ForegroundWatcher(both);
         Check("games: only the games themselves match", watcher.IsTarget("EscapeFromTarkov") && watcher.IsTarget("escapefromtarkovarena") &&
               !new[] { "EscapeFromTarkov_BE", "EscapeFromTarkovArena_BE", "BsgLauncher", "", null }.Any(watcher.IsTarget));
+    }
+
+    private static void AnyGame()
+    {
+        Check("any game: name, .exe, path and quotes all work", new[] { "Game", " game.EXE ", @"C:\My Games\Game.exe", "\"C:\\x\\Game.exe\"" }
+            .All(t => Config.ToProcessName(t).Equals("game", StringComparison.OrdinalIgnoreCase)));
+        var config = new Config { ProcessNames = ["EscapeFromTarkov", "SecretGame", "secretgame.exe"] };
+        Check("any game: the same one twice counts once", config.GetUsableProcessNames().Count == 2);
+        Check("any game: the log names only Tarkov", config.DescribeGamesForLog() == "EscapeFromTarkov, (added by user)");
+        Check("keep on: off by default, and saved", !new Config().KeepOnWhenTabbedOut &&
+            JsonSerializer.Deserialize<Config>(JsonSerializer.Serialize(new Config { KeepOnWhenTabbedOut = true }))!.KeepOnWhenTabbedOut);
+
+        // This test program plays the game: a real window that is never shown.
+        string me = System.Diagnostics.Process.GetCurrentProcess().ProcessName;
+        using var watcher = new ForegroundWatcher([me]);
+        var focus = new List<bool>();
+        watcher.FocusChanged += focus.Add;
+        var game = new Form();
+        nint window = game.Handle;
+        Check("keep on: no game seen yet", !watcher.IsTargetOpen);
+        Call(watcher, "Update", window, "test");
+        Check("keep on: game in front", watcher.IsTargetOpen && focus.SequenceEqual([true]));
+        Call(watcher, "Update", NativeMethods.GetShellWindow(), "test");
+        Check("keep on: tabbed out, but still open", watcher.IsTargetOpen && watcher.TargetWindow == window && focus.SequenceEqual([true, false]));
+        watcher.SetTargets([me, "Other"]);
+        Check("any game: adding one keeps the open game", watcher.IsTargetOpen);
+        watcher.SetTargets(["Other"]);
+        Check("any game: removing the open one lets go of it", !watcher.IsTargetOpen);
+        watcher.SetTargets([me]);
+        Call(watcher, "Update", window, "test");
+        watcher.ForgetTarget();
+        Check("keep on: Restore now lets go of it", !watcher.IsTargetOpen);
+        Call(watcher, "Update", window, "test");
+        bool openAgain = watcher.IsTargetOpen;
+        game.Dispose();
+        Check("keep on: ends when the game closes", openAgain && !watcher.IsTargetOpen);
+    }
+
+    private static void GamesList()
+    {
+        var saved = new List<string>();
+        string? error = null;
+        using var window = new AppListPage(["EscapeFromTarkov"], names =>
+        {
+            if (error == null) saved = names;
+            return error;
+        });
+        var list = Field<ListBox>(window, "_list");
+        string Message() => Field<Label>(window, "_message").Text;
+
+        Call(window, "RemoveSelected");
+        Check("app list tab: nothing selected, nothing removed", list.Items.Count == 1);
+        list.SelectedIndex = 0;
+        Call(window, "RemoveSelected");
+        Check("app list tab: the last one stays", list.Items.Count == 1 && Message().StartsWith("Keep at least one"));
+        Call(window, "Add", @"D:\Games\Other.exe");
+        Check("app list tab: added and saved right away", saved.SequenceEqual(["EscapeFromTarkov", "Other"]) && list.Items.Count == 2);
+        foreach (string wrong in new[] { "", " .exe", "other", "a|b", Environment.ProcessPath! }) Call(window, "Add", wrong);
+        Check("app list tab: blanks, doubles, odd names and this app are refused", list.Items.Count == 2 && saved.Count == 2);
+        error = "disk full";
+        Call(window, "Add", "Third");
+        Check("app list tab: not added if saving fails", list.Items.Count == 2 && Message().Contains("disk full"));
+        error = null;
+        list.SelectedIndex = 0;
+        Call(window, "RemoveSelected");
+        Check("app list tab: Tarkov can be removed too", saved.SequenceEqual(["Other"]) && list.Items.Count == 1);
+        Call(window, "ListRunningPrograms");
+        Check("app list tab: running programs can be listed", !Field<ComboBox>(window, "_name").Items.Contains("Other"));
     }
 
     private static void ImportAndExport()
@@ -98,6 +169,7 @@ internal static class PresetTests
         public string? SaveError;
         public readonly List<Preset?> Shown = new(); // everything sent to the screen, null = stopped
         public string? PreviewNote;
+        public readonly SettingsWindow Window;
         private readonly PresetEditor _editor;
 
         public EditorRig(params Preset[] extra)
@@ -107,11 +179,13 @@ internal static class PresetTests
             {
                 Shown.Add(preset);
                 return new(true, PreviewNote);
-            })
+            });
+            Window = new SettingsWindow(_editor, new KeybindsPage(_ => Keys.None, (_, _) => null, () => null), new AppListPage(["Game"], _ => null),
+                new BehaviorPage(() => false, _ => null, () => ""))
             {
                 StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000), ShowInTaskbar = false
             };
-            _editor.Show();
+            Window.Show();
             Application.DoEvents();
         }
 
@@ -151,12 +225,12 @@ internal static class PresetTests
             return bar.Value;
         }
 
-        public void ToFront() => Call(_editor, "OnActivated", EventArgs.Empty);
-        public void ToBack() => Call(_editor, "OnDeactivate", EventArgs.Empty);
+        public void ToFront() => Call(Window, "OnActivated", EventArgs.Empty);
+        public void ToBack() => Call(Window, "OnDeactivate", EventArgs.Empty);
         public void Close()
         {
             _editor.GetType().GetField("_unsaved", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(_editor, false); // no question
-            _editor.Close();
+            Window.Close();
         }
 
         /// <summary>Lets the window's timers run.</summary>
@@ -172,10 +246,11 @@ internal static class PresetTests
 
         public bool Save() => (bool)Call(_editor, "Save", false)!;
         public bool SaveAndUse() => (bool)Call(_editor, "Save", true)!;
+        public void ReloadPresets() => _editor.ShowPresets(Config.GetUsablePresets());
         public void New() => Call(_editor, "AddPreset");
         public void Delete() => Call(_editor, "DeleteSelected");
         public void Import(params Preset[] presets) => Call(_editor, "Import", PresetFile.ToText(presets));
-        public void Dispose() => _editor.Dispose();
+        public void Dispose() => Window.Dispose();
     }
 
     private static void Editing()
@@ -250,6 +325,14 @@ internal static class PresetTests
         editor.Drag("_gamma", 250);
         Check("limit: pushing against it isn't an unsaved change", !editor.Unsaved);
 
+        editor.Set("_gamma", 1.3);
+        bool wasUnsaved = editor.Unsaved;
+        editor.Config.Presets = [NewPreset("From the file", 1.1, 0, 1)];
+        editor.ReloadPresets();
+        Check("reload: the list is filled again and changes are dropped", wasUnsaved && !editor.Unsaved &&
+            editor.List.Items.Count == 1 && editor.Name.Text == "From the file" && editor.Get("_gamma") == 1.1);
+        Check("reload: saving afterwards keeps what the file had", editor.Save() && editor.Config.Presets.Single().Name == "From the file");
+
         using var strong = new EditorRig(NewPreset("Typing mistake", 16, 0.02, 1.05));
         Check("limit: too strong in config.json is lowered, not saved by itself", strong.Unsaved &&
             strong.Message.Contains("'Typing mistake'") && strong.Config.Presets[2].Gamma == 16);
@@ -291,6 +374,17 @@ internal static class PresetTests
         Check("preview: nothing is sent from behind", editor.Shown.Count == 2);
         editor.ToFront();
         Check("preview: back in front shows it again", editor.Shown.Count == 3 && editor.Shown[^1]!.Gamma == 1.35);
+
+        EditorRig.Wait(150);
+        editor.Window.Tab = SettingsTab.Keybinds;
+        Check("settings: another tab stops the preview", editor.Shown.Count == 4 && editor.Shown[^1] == null);
+        editor.ToBack();
+        editor.ToFront();
+        Check("settings: and it stays stopped there", editor.Shown.Count == 4);
+        editor.Window.Tab = SettingsTab.Presets;
+        Check("settings: back on Presets, with the unsaved change", editor.Shown.Count == 5 && editor.Shown[^1]!.Gamma == 1.35 && editor.Unsaved);
+        Check("settings: tabs", Field<TabControl>(editor.Window, "_tabs").TabPages.Cast<TabPage>().Select(t => t.Text)
+            .SequenceEqual(["Presets", "Keybinds", "App List", "Behavior"]));
 
         EditorRig.Wait(150);
         editor.PreviewNote = "The app is off.";

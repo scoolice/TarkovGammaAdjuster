@@ -4,7 +4,7 @@ namespace TarkovGammaAdjuster;
 /// Whether the app may change the display. There are two separate reasons for
 /// "no", and turning the app back on only clears the first:
 ///
-/// - Off: the user turned it off (Ctrl+Alt+Home or the tray menu).
+/// - Off: the user turned it off (the off key or the tray menu).
 /// - Failed: a display call failed or got stuck. Stays set until the app is
 ///   restarted, because carrying on is what could lead to a black screen.
 ///

@@ -9,8 +9,11 @@ internal static class Test
     public static int Total { get; private set; }
     public static int Failed { get; private set; }
 
+    public static string? OnlyGroup { get; set; } // null = all
+
     public static void Group(string name, Action run)
     {
+        if (OnlyGroup != null && !name.Contains(OnlyGroup, StringComparison.OrdinalIgnoreCase)) return;
         Console.WriteLine($"\n{name}");
         try
         {

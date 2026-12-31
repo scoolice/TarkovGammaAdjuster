@@ -8,7 +8,7 @@ namespace TarkovGammaAdjuster;
 ///
 /// People are asked to attach this file to a public GitHub issue, so it must
 /// not name other programs or the Windows user: callers log only Tarkov's
-/// name, and the user's folder is hidden in anything logged here.
+/// name (see Config.NameForLog), and the user's folder is hidden in anything logged here.
 /// </summary>
 internal static class Logger
 {

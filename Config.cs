@@ -23,7 +23,7 @@ public sealed class Config
 {
     private static readonly string[] DefaultProcessNames = ["EscapeFromTarkov", "EscapeFromTarkovArena"];
 
-    // The games to watch for, by process name: Tarkov and Tarkov Arena.
+    // The programs to watch for, by process name. Tarkov and Tarkov Arena to start with.
     public List<string> ProcessNames { get; set; } = [.. DefaultProcessNames];
 
     // The single name used up to 1.0. Only read, and moved into ProcessNames.
@@ -41,6 +41,11 @@ public sealed class Config
 
     // Show the preset's name for a moment after switching with the hotkey.
     public bool ShowPresetName { get; set; } = true;
+
+    // Keep the colors on while a game is open but not in front.
+    public bool KeepOnWhenTabbedOut { get; set; }
+
+    public HotkeySettings Hotkeys { get; set; } = new();
 
     // There's no test mode setting: the app checks every monitor itself at
     // startup. An "IdentityTestMode" left in a 1.0 config.json is ignored.
@@ -64,22 +69,33 @@ public sealed class Config
     /// <summary>The names to look for; tolerates gaps and ".exe" in a hand-edited file. Never empty.</summary>
     public List<string> GetUsableProcessNames()
     {
-        var names = (ProcessNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(CleanProcessName).ToList();
+        var names = (ProcessNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(ToProcessName)
+            .Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         return names.Count > 0 ? names : [.. DefaultProcessNames];
     }
 
-    private static string CleanProcessName(string name)
+    /// <summary>What Windows calls a program, from what someone typed: a name, with or without ".exe", or a path.</summary>
+    public static string ToProcessName(string text)
     {
-        name = name.Trim();
-        return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+        string name = Path.GetFileName(text.Trim().Trim('"')).Trim();
+        return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4].Trim() : name;
     }
+
+    /// <summary>
+    /// How a watched program appears in the log. That may end up in a public
+    /// issue, so only the games everyone has in their list are named.
+    /// </summary>
+    public static string NameForLog(string processName) =>
+        DefaultProcessNames.Contains(processName, StringComparer.OrdinalIgnoreCase) ? processName : "(added by user)";
+
+    public string DescribeGamesForLog() => string.Join(", ", GetUsableProcessNames().Select(NameForLog));
 
     /// <summary>Keeps a game name someone set in 1.0. Those files get Arena through the default list.</summary>
     public void MoveOldProcessName()
     {
         if (!string.IsNullOrWhiteSpace(ProcessName) &&
-            !GetUsableProcessNames().Contains(CleanProcessName(ProcessName), StringComparer.OrdinalIgnoreCase))
-            ProcessNames = [.. GetUsableProcessNames(), CleanProcessName(ProcessName)];
+            !GetUsableProcessNames().Contains(ToProcessName(ProcessName), StringComparer.OrdinalIgnoreCase))
+            ProcessNames = [.. GetUsableProcessNames(), ToProcessName(ProcessName)];
         ProcessName = null;
     }
 
@@ -153,7 +169,12 @@ public sealed class Config
 
     public void Save()
     {
-        var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+        var json = JsonSerializer.Serialize(this, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            // Otherwise "Ctrl+Alt+Home" is written as "Ctrl\u002BAlt\u002BHome".
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
         File.WriteAllText(PathOnDisk, json);
     }
 }

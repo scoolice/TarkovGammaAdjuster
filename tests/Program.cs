@@ -1,14 +1,16 @@
 // Runs every test and prints one line each. Exit code = number of failures.
+// With part of a group's name, runs only that group.
 
 using TarkovGammaAdjuster.Tests;
 
 internal static class Program
 {
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.SystemAware);
         Application.EnableVisualStyles();
+        Test.OnlyGroup = args.FirstOrDefault();
 
         Test.Group("Gamma ramp", RampTests.Run);
         Test.Group("Gamma on the right monitor", GammaApplierTests.Run);

@@ -10,10 +10,9 @@ namespace TarkovGammaAdjuster;
 public sealed class ForegroundWatcher : IDisposable
 {
     /// <summary>
-    /// Processes to watch for, without ".exe". Can be changed while running (from
-    /// the UI thread); takes effect on the next foreground change.
+    /// Processes to watch for, without ".exe". Change them with SetTargets.
     /// </summary>
-    public IReadOnlyList<string> TargetProcessNames { get; set; }
+    public IReadOnlyList<string> TargetProcessNames { get; private set; }
 
     /// <summary>
     /// The target process's most recent foreground window, 0 if none seen yet.
@@ -22,6 +21,21 @@ public sealed class ForegroundWatcher : IDisposable
     /// </summary>
     public nint TargetWindow => _targetWindow;
     private volatile nint _targetWindow;
+    private volatile uint _targetProcessId;
+    private string? _targetName;
+
+    /// <summary>
+    /// True while that window still exists, in front or not. The process is
+    /// compared too, because Windows reuses window numbers. Any thread.
+    /// </summary>
+    public bool IsTargetOpen
+    {
+        get
+        {
+            nint window = _targetWindow;
+            return window != 0 && NativeMethods.GetWindowThreadProcessId(window, out uint pid) != 0 && pid == _targetProcessId;
+        }
+    }
 
     private readonly NativeMethods.WinEventDelegate _callback; // keep alive: GC won't collect a delegate passed to native code
     private nint _hook;
@@ -36,6 +50,20 @@ public sealed class ForegroundWatcher : IDisposable
         TargetProcessNames = targetProcessNames;
         _callback = OnWinEvent; // store the delegate as a field, not a local, so it isn't GC'd
     }
+
+    /// <summary>
+    /// Changes the list while running, on the UI thread. The next Recheck looks
+    /// at the window in front again, in case it was just added or removed.
+    /// </summary>
+    public void SetTargets(IReadOnlyList<string> names)
+    {
+        TargetProcessNames = names;
+        if (!IsTarget(_targetName)) ForgetTarget();
+        _lastWindow = 0;
+    }
+
+    /// <summary>Counts no window as the game's until one comes to the front.</summary>
+    public void ForgetTarget() => _targetWindow = 0;
 
     public void Start()
     {
@@ -96,12 +124,17 @@ public sealed class ForegroundWatcher : IDisposable
 
         bool nowFocused = IsTarget(processName);
 
-        // Only the games are named: the log may be attached to a public issue, and
+        // Only Tarkov is named: the log may be attached to a public issue, and
         // which other programs someone uses is none of anyone's business.
-        Logger.Log($"{source} -> {(nowFocused ? $"process='{processName}'" : "another program")} matchesTarget={nowFocused}");
+        Logger.Log($"{source} -> {(nowFocused ? $"process='{Config.NameForLog(processName!)}'" : "another program")} matchesTarget={nowFocused}");
 
         // Set before FocusChanged fires, so the write it triggers sees this window.
-        if (nowFocused) _targetWindow = hwnd;
+        if (nowFocused)
+        {
+            _targetName = processName;
+            _targetProcessId = pid;
+            _targetWindow = hwnd;
+        }
 
         if (nowFocused != _isTargetFocused)
         {
